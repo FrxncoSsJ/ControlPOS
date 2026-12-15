@@ -1,0 +1,110 @@
+:root {
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --paper-bg: #FAF7F2;
+  --card-border: #E7E0D5;
+  --pine-dark: #113B35;
+}
+
+html, body {
+  font-family: 'Plus Jakarta Sans', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  background-color: var(--paper-bg);
+  color: #1C1917;
+  -webkit-tap-highlight-color: transparent;
+  overscroll-behavior-y: contain;
+}
+
+.pb-nav-safe {
+  padding-bottom: calc(6rem + var(--safe-bottom));
+}
+
+.bottom-nav-safe {
+  padding-bottom: var(--safe-bottom);
+}
+
+/* Warm subtle card shadow */
+.warm-card {
+  background: #FFFFFF;
+  border: 1px solid #E7E0D5;
+  box-shadow: 0 2px 12px rgba(41, 37, 36, 0.045);
+}
+
+/* html5-qrcode container styling */
+#scanner-reader {
+  border: none !important;
+  background: #0C1A18;
+}
+
+#scanner-reader video {
+  width: 100% !important;
+  height: auto !important;
+  max-height: 360px;
+  object-fit: cover;
+  border-radius: 0.875rem;
+}
+
+#scanner-reader__dashboard,
+#scanner-reader__header_message {
+  display: none !important;
+}
+
+/* Laser pulse animation */
+@keyframes scanPulse {
+  0%, 100% {
+    opacity: 0.45;
+    transform: translateY(-10px);
+  }
+  50% {
+    opacity: 1;
+    transform: translateY(10px);
+  }
+}
+
+.scan-laser {
+  animation: scanPulse 1.8s ease-in-out infinite;
+}
+
+@keyframes slideUp {
+  from {
+    opacity: 0;
+    transform: translateY(12px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-slide-up {
+  animation: slideUp 0.22s ease-out;
+}
+
+/* Subtle warm scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #D6CFC2;
+  border-radius: 9999px;
+}
+
+/* Print layout for QR Labels */
+@media print {
+  body * {
+    visibility: hidden !important;
+  }
+  #print-label-area,
+  #print-label-area * {
+    visibility: visible !important;
+  }
+  #print-label-area {
+    position: fixed;
+    inset: 0;
+    display: flex !important;
+    align-items: center;
+    justify-content: center;
+    background: #FFFFFF;
+    padding: 16px;
+  }
+}

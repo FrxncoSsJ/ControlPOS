@@ -1,0 +1,415 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model - ControlPOS & Inventario (Barras + QR) v2
+// ===============================================================
+//
+// This security rules file assumes the following Cloud Firestore structures:
+//
+// Collection: config
+// Document ID: sistema (singleton, one-time immutable bootstrap document)
+// Fields (all 2 required, strict schema):
+//   - adminUid: string (required, immutable, must equal request.auth.uid on create)
+//   - initializedAt: timestamp (required, immutable, must equal request.time on create)
+//
+// Collection: usuarios (Team Profiles & RBAC)
+// Document ID: {uid} (Firebase Auth UID, 1..128 chars)
+// Fields (all 8 required, strict schema):
+//   - uid: string (required, immutable, 1..128 chars, must equal {uid})
+//   - nombre: string (required, 1..60 chars) - Visible staff name on receipts/audit logs
+//   - email: string (required, immutable, 3..100 chars, valid email format)
+//   - rol: string (required, enum: 'ADMIN' | 'CAJERO' | 'BODEGA')
+//   - activo: bool (required) - Active/paused flag; false immediately revokes POS access
+//   - dispositivoDefault: string (required, 1..50 chars) - Default terminal/device label
+//   - createdAt: timestamp (required, immutable, must equal request.time on create)
+//   - updatedAt: timestamp (required, must equal request.time on create & update)
+//
+// Collection: productos (Catalog & Live Stock)
+// Document ID: {codigo} (string, 1..100 chars; sanitized barcode or QR code)
+// Fields (all 10 required, strict schema):
+//   - nombre: string (required, 1..150 chars) - Product display name
+//   - codigo: string (required, immutable, 1..100 chars, must equal {codigo})
+//   - tipoCodigo: string (required, enum: 'BARRAS' | 'QR')
+//   - categoria: string (required, enum: 'Librería' | 'Papelería' | 'Bebidas' | 'Comida' | 'Abarrotes' | 'Artículos' | 'Otros')
+//   - stockActual: int (required, 0..100000000) - Current inventory units
+//   - stockMinimo: int (required, 0..100000000) - Low-stock alert threshold
+//   - precioCosto: int (required, 0..1000000000) - Unit cost in CLP
+//   - precioVentaB2C: int (required, 0..1000000000) - Retail B2C unit price in CLP
+//   - precioVentaB2B: int (required, 0..1000000000) - Wholesale B2B unit price in CLP
+//   - updatedAt: timestamp (required, must equal request.time on create & update)
+//
+// Collection: movimientos (IMMUTABLE AUDIT LOG - append-only)
+// Document ID: {movimientoId} (auto-generated Firestore ID)
+// Fields (all 15 required, strict schema):
+//   - fecha: timestamp (required, must equal request.time) - Server-authoritative timestamp
+//   - fechaDia: string (required, YYYY-MM-DD) - Local date key for daily close queries
+//   - mesAnio: string (required, YYYY-MM, must match fechaDia[0:7]) - Month key for finance queries
+//   - tipo: string (required, enum: 'VENTA_B2C' | 'VENTA_B2B' | 'GASTO_INVENTARIO' | 'GASTO_OPERATIVO' | 'ENTRADA_STOCK')
+//   - productoCodigo: string (required, 0..100 chars; '' allowed for GASTO_OPERATIVO, 1..100 for stock ops)
+//   - productoNombre: string (required, 1..200 chars) - Product name or operational expense concept
+//   - cantidad: int (required, 1..1000000) - Units moved (1 for operational expenses)
+//   - montoTotal: int (required, 0..10000000000) - Total amount in CLP (0 allowed for no-cost restocks)
+//   - clienteEmpresa: string (required, 0..120 chars) - Optional B2B company name ('' when unused)
+//   - rutCliente: string (required, 0..20 chars) - Optional B2B tax ID / RUT ('' when unused)
+//   - documentoRef: string (required, 0..40 chars) - Optional receipt / invoice number ('' when unused)
+//   - nota: string (required, 0..250 chars) - Optional note / shrinkage reason / cart summary
+//   - dispositivoUsuario: string (required, 1..50 chars) - POS terminal / device label
+//   - usuarioNombre: string (required, 1..60 chars) - Staff display name at time of operation
+//   - usuarioUid: string (required, must equal request.auth.uid) - Authenticated actor UID
+//
+// Access Model:
+//   - Default deny on all paths.
+//   - First authenticated user claims `config/sistema` + `usuarios/{uid}` (`rol: 'ADMIN'`) atomically once.
+//   - Only active registered staff (`usuarios/{uid}.activo == true`) can operate `productos` and `movimientos`.
+//     Unregistered accounts (e.g., external self-signups) and paused accounts (`activo == false`) are blocked.
+//   - Only active ADMINs can list `usuarios`, create new team members, and edit other users' roles/status.
+//   - `config/sistema` and `movimientos` are strictly immutable (no updates or deletes).
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Check if the request comes from an authenticated Firebase Auth user.
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Check if the authenticated user owns the target document ID.
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Check if the authenticated user has an active team profile in `usuarios/{uid}`.
+    // Strictly requires an existing profile with `activo == true` so paused users
+    // and unauthorized/self-registered accounts cannot read or write POS data.
+    function isActiveStaff() {
+      return isAuthenticated() &&
+        exists(/databases/$(database)/documents/usuarios/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/usuarios/$(request.auth.uid)).data.activo == true;
+    }
+
+    // Check if the authenticated user is an active ADMIN.
+    // Authority is derived from the protected `usuarios/{uid}` profile (which cannot
+    // be self-escalated) anchored to the immutable one-time `config/sistema` bootstrap.
+    function isAdmin() {
+      return isAuthenticated() &&
+        exists(/databases/$(database)/documents/usuarios/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/usuarios/$(request.auth.uid)).data.rol == 'ADMIN' &&
+        get(/databases/$(database)/documents/usuarios/$(request.auth.uid)).data.activo == true;
+    }
+
+    // Validate that the document contains all required fields.
+    function hasRequiredFields(data, fields) {
+      return data.keys().hasAll(fields);
+    }
+
+    // Validate that the document contains ONLY the explicitly allowed fields.
+    function hasOnlyAllowedFields(data, fields) {
+      return data.keys().hasOnly(fields);
+    }
+
+    // Validate that immutable fields have not changed on update.
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    // Validate a string value is within [minLen, maxLen].
+    function isValidString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    // Validate an integer value is within [minVal, maxVal].
+    function isValidInt(val, minVal, maxVal) {
+      return val is int && val >= minVal && val <= maxVal;
+    }
+
+    // Validate email format and bounded length.
+    function isValidEmail(val) {
+      return isValidString(val, 3, 100) &&
+        val.matches('^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$');
+    }
+
+    // Validate YYYY-MM-DD date key format.
+    function isValidDateKey(val) {
+      return val is string &&
+        val.matches('^\\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\\d|3[01])$');
+    }
+
+    // Validate YYYY-MM month key format.
+    function isValidMonthKey(val) {
+      return val is string &&
+        val.matches('^\\d{4}-(0[1-9]|1[0-2])$');
+    }
+
+    // Check if the caller is atomically bootstrapping the first Admin profile
+    // in the same writeBatch that creates `/config/sistema`.
+    function isFirstAdminBootstrap(uid) {
+      return isOwner(uid) &&
+        !exists(/databases/$(database)/documents/config/sistema) &&
+        existsAfter(/databases/$(database)/documents/config/sistema) &&
+        getAfter(/databases/$(database)/documents/config/sistema).data.adminUid == request.auth.uid &&
+        request.resource.data.rol == 'ADMIN' &&
+        request.resource.data.activo == true;
+    }
+
+    // Check if the original bootstrapped Admin is restoring their own profile
+    // (anchored to immutable `/config/sistema.adminUid`).
+    function isAdminRecovery(uid) {
+      return isOwner(uid) &&
+        exists(/databases/$(database)/documents/config/sistema) &&
+        get(/databases/$(database)/documents/config/sistema).data.adminUid == request.auth.uid &&
+        request.resource.data.rol == 'ADMIN' &&
+        request.resource.data.activo == true;
+    }
+
+    // ===============================================================
+    // Domain Validators (Called in BOTH create and update where applicable)
+    // ===============================================================
+
+    // Validator for singleton bootstrap document `config/sistema`.
+    function isValidSistemaConfig(data) {
+      let allowedFields = ['adminUid', 'initializedAt'];
+      return hasOnlyAllowedFields(data, allowedFields) &&
+        hasRequiredFields(data, allowedFields) &&
+        data.adminUid is string &&
+        data.adminUid == request.auth.uid &&
+        data.initializedAt is timestamp &&
+        data.initializedAt == request.time;
+    }
+
+    // Full schema and business-logic validator for `usuarios/{uid}`.
+    function isValidUsuario(data, docId) {
+      let allowedFields = [
+        'uid',
+        'nombre',
+        'email',
+        'rol',
+        'activo',
+        'dispositivoDefault',
+        'createdAt',
+        'updatedAt'
+      ];
+      let validRoles = ['ADMIN', 'CAJERO', 'BODEGA'];
+
+      return hasOnlyAllowedFields(data, allowedFields) &&
+        hasRequiredFields(data, allowedFields) &&
+        isValidString(docId, 1, 128) &&
+        isValidString(data.uid, 1, 128) &&
+        data.uid == docId &&
+        isValidString(data.nombre, 1, 60) &&
+        isValidEmail(data.email) &&
+        data.rol is string && data.rol in validRoles &&
+        data.activo is bool &&
+        isValidString(data.dispositivoDefault, 1, 50) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        data.updatedAt == request.time;
+    }
+
+    // Full schema and business-logic validator for `productos/{codigo}`.
+    // Supports full product creates/edits (setDoc / merge) AND atomic stock
+    // updates (runTransaction tx.update & offline writeBatch increment()),
+    // because Firestore evaluates `request.resource.data` as the complete
+    // post-write document state.
+    function isValidProducto(data, docId) {
+      let allowedFields = [
+        'nombre',
+        'codigo',
+        'tipoCodigo',
+        'categoria',
+        'stockActual',
+        'stockMinimo',
+        'precioCosto',
+        'precioVentaB2C',
+        'precioVentaB2B',
+        'updatedAt'
+      ];
+      let validCodeTypes = ['BARRAS', 'QR'];
+      let validCategories = [
+        'Librería',
+        'Papelería',
+        'Bebidas',
+        'Comida',
+        'Abarrotes',
+        'Artículos',
+        'Otros'
+      ];
+
+      return hasOnlyAllowedFields(data, allowedFields) &&
+        hasRequiredFields(data, allowedFields) &&
+        isValidString(docId, 1, 100) &&
+        isValidString(data.codigo, 1, 100) &&
+        data.codigo == docId &&
+        isValidString(data.nombre, 1, 150) &&
+        data.tipoCodigo is string && data.tipoCodigo in validCodeTypes &&
+        data.categoria is string && data.categoria in validCategories &&
+        isValidInt(data.stockActual, 0, 100000000) &&
+        isValidInt(data.stockMinimo, 0, 100000000) &&
+        isValidInt(data.precioCosto, 0, 1000000000) &&
+        isValidInt(data.precioVentaB2C, 0, 1000000000) &&
+        isValidInt(data.precioVentaB2B, 0, 1000000000) &&
+        data.updatedAt is timestamp &&
+        data.updatedAt == request.time;
+    }
+
+    // Full schema and business-logic validator for `movimientos/{movimientoId}`.
+    function isValidMovimiento(data) {
+      let allowedFields = [
+        'fecha',
+        'fechaDia',
+        'mesAnio',
+        'tipo',
+        'productoCodigo',
+        'productoNombre',
+        'cantidad',
+        'montoTotal',
+        'clienteEmpresa',
+        'rutCliente',
+        'documentoRef',
+        'nota',
+        'dispositivoUsuario',
+        'usuarioNombre',
+        'usuarioUid'
+      ];
+      let validTypes = [
+        'VENTA_B2C',
+        'VENTA_B2B',
+        'GASTO_INVENTARIO',
+        'GASTO_OPERATIVO',
+        'ENTRADA_STOCK'
+      ];
+
+      return hasOnlyAllowedFields(data, allowedFields) &&
+        hasRequiredFields(data, allowedFields) &&
+        data.fecha is timestamp &&
+        data.fecha == request.time &&
+        isValidDateKey(data.fechaDia) &&
+        isValidMonthKey(data.mesAnio) &&
+        data.fechaDia[0:7] == data.mesAnio &&
+        data.tipo is string && data.tipo in validTypes &&
+        isValidString(data.productoCodigo, 0, 100) &&
+        (data.tipo == 'GASTO_OPERATIVO' || data.productoCodigo.size() >= 1) &&
+        isValidString(data.productoNombre, 1, 200) &&
+        isValidInt(data.cantidad, 1, 1000000) &&
+        isValidInt(data.montoTotal, 0, 10000000000) &&
+        isValidString(data.clienteEmpresa, 0, 120) &&
+        isValidString(data.rutCliente, 0, 20) &&
+        isValidString(data.documentoRef, 0, 40) &&
+        isValidString(data.nota, 0, 250) &&
+        isValidString(data.dispositivoUsuario, 1, 50) &&
+        isValidString(data.usuarioNombre, 1, 60) &&
+        isValidString(data.usuarioUid, 1, 128) &&
+        data.usuarioUid == request.auth.uid;
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // One-Time Immutable System Bootstrap Anchor
+    match /config/sistema {
+      // Authenticated clients may check whether initial admin bootstrap is required.
+      allow get: if isAuthenticated();
+      allow list: if false;
+
+      // Only the very first authenticated user can initialize the system,
+      // atomically alongside their own `usuarios/{uid}` ADMIN profile.
+      allow create: if isAuthenticated() &&
+        !exists(/databases/$(database)/documents/config/sistema) &&
+        existsAfter(/databases/$(database)/documents/usuarios/$(request.auth.uid)) &&
+        isValidSistemaConfig(request.resource.data);
+
+      // Strictly immutable once claimed.
+      allow update, delete: if false;
+    }
+
+    // Team Profiles & Role-Based Access Control (contains staff email PII)
+    match /usuarios/{uid} {
+      // Users can read only their own profile; active ADMINs can read any profile.
+      allow get: if isAuthenticated() && (request.auth.uid == uid || isAdmin());
+
+      // Only active ADMINs can list the full team directory.
+      allow list: if isAdmin();
+
+      // Create permitted only for:
+      //   A) Atomic first-admin bootstrap with `/config/sistema`,
+      //   B) Original admin profile recovery anchored to `/config/sistema.adminUid`,
+      //   C) Active ADMIN provisioning a new team member.
+      allow create: if isValidUsuario(request.resource.data, uid) &&
+        request.resource.data.createdAt == request.time &&
+        (
+          isFirstAdminBootstrap(uid) ||
+          isAdminRecovery(uid) ||
+          isAdmin()
+        );
+
+      // Update enforces full schema validation and immutable identity fields.
+      //   - Self-update (active staff): display `nombre` + `updatedAt` ONLY (no role/status escalation).
+      //   - Admin-update (other staff only): `nombre`, `rol`, `activo`, `dispositivoDefault`, `updatedAt`.
+      allow update: if isValidUsuario(request.resource.data, uid) &&
+        areImmutableFieldsUnchanged(['uid', 'email', 'createdAt']) &&
+        (
+          (
+            isActiveStaff() &&
+            isOwner(uid) &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['nombre', 'updatedAt'])
+          ) ||
+          (
+            isAdmin() &&
+            request.auth.uid != uid &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['nombre', 'rol', 'activo', 'dispositivoDefault', 'updatedAt'])
+          )
+        );
+
+      // Team profiles cannot be deleted; pause access via `activo: false` instead.
+      allow delete: if false;
+    }
+
+    // Product Catalog & Live Stock
+    match /productos/{codigo} {
+      // Active store staff can read single products and listen to catalog.
+      allow read: if isActiveStaff();
+
+      // Creating a product requires active staff, strict schema validation, and codigo == docId.
+      allow create: if isActiveStaff() &&
+        isValidProducto(request.resource.data, codigo);
+
+      // Supports full product edits (setDoc merge), single-item transactions, multi-item
+      // cart checkouts, and offline batch increments while keeping `codigo` immutable
+      // and enforcing full post-write schema validity and stockActual >= 0.
+      allow update: if isActiveStaff() &&
+        areImmutableFieldsUnchanged(['codigo']) &&
+        isValidProducto(request.resource.data, codigo);
+
+      // Products may be removed from catalog while keeping audit history in `movimientos`.
+      // To restrict deletions to Admins only, replace `isActiveStaff()` with `isAdmin()`.
+      allow delete: if isActiveStaff();
+    }
+
+    // Immutable Financial & Inventory Audit Log
+    match /movimientos/{movimientoId} {
+      // Active store staff can query by `mesAnio` or `fechaDia`.
+      allow read: if isActiveStaff();
+
+      // Append-only creation with strict 15-field schema, server timestamp,
+      // date-key coherence, and verified actor UID (`usuarioUid == request.auth.uid`).
+      allow create: if isActiveStaff() &&
+        isValidMovimiento(request.resource.data);
+
+      // Audit log entries are strictly immutable: no edits or deletions allowed.
+      allow update, delete: if false;
+    }
+
+    // ===============================================================
+    // Default Deny Catch-All
+    // ===============================================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

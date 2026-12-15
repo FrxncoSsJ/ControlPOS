@@ -1,0 +1,2826 @@
+// =============================================================================
+// ControlPOS & Inventario (Barras + QR) v2 - Aplicación Principal (ES Modules)
+// Stack: Firebase Modular SDK v10+ (Cloud Firestore + Auth Persistente),
+//        html5-qrcode, qrcode.js, Chart.js, Web Audio API, PWA Offline-First
+// =============================================================================
+
+import { initializeApp, getApps } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js";
+import {
+  initializeFirestore,
+  getFirestore,
+  persistentLocalCache,
+  persistentMultipleTabManager,
+  collection,
+  doc,
+  getDoc,
+  setDoc,
+  addDoc,
+  updateDoc,
+  deleteDoc,
+  onSnapshot,
+  query,
+  where,
+  runTransaction,
+  writeBatch,
+  increment,
+  serverTimestamp,
+} from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
+import {
+  getAuth,
+  setPersistence,
+  browserLocalPersistence,
+  browserSessionPersistence,
+  onAuthStateChanged,
+  signInWithEmailAndPassword,
+  createUserWithEmailAndPassword,
+  signOut,
+} from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
+
+// =============================================================================
+// 1. CONFIGURACIÓN DE FIREBASE
+// =============================================================================
+const firebaseConfig = {
+  apiKey: "AIzaSyDRzWhHG-TtGneYhkIZnJnP5x0i840pilE",
+  authDomain: "libreria1cn.firebaseapp.com",
+  projectId: "libreria1cn",
+  storageBucket: "libreria1cn.firebasestorage.app",
+  messagingSenderId: "536523604916",
+  appId: "1:536523604916:web:143d65308566a27f4fa8e1",
+  measurementId: "G-JJRMNPCSVL",
+};
+
+// =============================================================================
+// 2. INICIALIZACIÓN DE FIREBASE CON PERSISTENCIA OFFLINE (IndexedDB)
+// =============================================================================
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+
+// Mantener la sesión persistente por defecto en dispositivos móviles/PWA
+setPersistence(auth, browserLocalPersistence).catch(() => {});
+
+let db;
+try {
+  db = initializeFirestore(app, {
+    localCache: persistentLocalCache({
+      tabManager: persistentMultipleTabManager(),
+    }),
+  });
+} catch (err) {
+  console.warn("Fallback a Firestore estándar (IndexedDB no disponible):", err);
+  db = getFirestore(app);
+}
+
+// Instancia secundaria para que el Admin cree nuevos usuarios sin cerrar su sesión
+function getSecondaryAuth() {
+  const existing = getApps().find((a) => a.name === "UserCreator");
+  const secondaryApp = existing || initializeApp(firebaseConfig, "UserCreator");
+  return getAuth(secondaryApp);
+}
+
+// =============================================================================
+// 3. ESTADO GLOBAL DE LA APLICACIÓN
+// =============================================================================
+const state = {
+  activeTab: "escaner",
+  deviceName: localStorage.getItem("controlpos_device") || "Caja 1",
+  beepEnabled: localStorage.getItem("controlpos_beep") !== "false",
+  autoCartMode: localStorage.getItem("controlpos_autocart") === "true",
+
+  // Sesión y perfil de usuario
+  user: null,
+  userProfile: null, // { uid, nombre, email, rol, activo, dispositivoDefault }
+  teamUsers: [],
+
+  // Datos sincronizados en tiempo real desde Firestore
+  productsMap: new Map(),
+  productsList: [],
+  monthMovements: [],
+  dailyMovements: [],
+  todayMovements: [],
+
+  // Carrito multi-producto
+  cart: [], // [{ codigo, nombre, cantidad, precioUnitario, stockMax }]
+  cartChannel: "B2C", // 'B2C' | 'B2B'
+
+  // Filtros y selecciones
+  selectedMonth: getLocalMonthStr(),
+  selectedDate: getLocalDateStr(),
+  selectedProductCode: null,
+  chartMode: "daily",
+  financeChart: null,
+
+  // Estado del escáner
+  html5QrCode: null,
+  scannerRunning: false,
+  torchOn: false,
+  lastScanCode: "",
+  lastScanTime: 0,
+
+  // Desuscripciones de onSnapshot
+  unsubProducts: null,
+  unsubMonth: null,
+  unsubDaily: null,
+  unsubToday: null,
+  unsubTeam: null,
+
+  // Referencia para QR y modal de movimiento individual
+  currentQrProduct: null,
+  saleChannel: "B2C",
+};
+
+// =============================================================================
+// 4. UTILIDADES (CLP, FECHA LOCAL CHILE, BEEP, TOAST, SEGURIDAD HTML)
+// =============================================================================
+const clpFormatter = new Intl.NumberFormat("es-CL", {
+  style: "currency",
+  currency: "CLP",
+  maximumFractionDigits: 0,
+});
+
+function formatCLP(value) {
+  return clpFormatter.format(Math.round(Number(value) || 0));
+}
+
+function getLocalDateStr(date = new Date()) {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, "0");
+  const d = String(date.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+
+function getLocalMonthStr(date = new Date()) {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, "0");
+  return `${y}-${m}`;
+}
+
+function formatTimeFromTimestamp(ts) {
+  if (!ts) return "Pendiente";
+  const d = typeof ts.toDate === "function" ? ts.toDate() : new Date(ts);
+  if (Number.isNaN(d.getTime())) return "--:--";
+  return d.toLocaleTimeString("es-CL", {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+}
+
+function timestampToMillis(ts) {
+  if (!ts) return Date.now();
+  if (typeof ts.toMillis === "function") return ts.toMillis();
+  if (ts.seconds) return ts.seconds * 1000;
+  return new Date(ts).getTime() || 0;
+}
+
+function sanitizeCode(raw) {
+  let clean = String(raw || "").trim().replace(/\//g, "-").slice(0, 100);
+  if (/^\.+$/.test(clean)) clean = "QR-ITEM";
+  return clean;
+}
+
+function detectCodeType(code, formatName = "") {
+  if (formatName) {
+    return formatName.toUpperCase().includes("QR") ? "QR" : "BARRAS";
+  }
+  if (/^QR[-_]/i.test(code)) return "QR";
+  if (/^\d{8,14}$/.test(code)) return "BARRAS";
+  return "BARRAS";
+}
+
+function defaultNameFromEmail(email) {
+  if (!email) return "Usuario";
+  const base = email.split("@")[0].replace(/[._-]+/g, " ");
+  return base.charAt(0).toUpperCase() + base.slice(1, 50);
+}
+
+function getCurrentUserName() {
+  return (
+    state.userProfile?.nombre ||
+    defaultNameFromEmail(state.user?.email) ||
+    "Usuario"
+  ).slice(0, 60);
+}
+
+function escapeHtml(str) {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+// Sonido Beep de caja con Web Audio API
+let audioCtx = null;
+function playBeep(type = "success") {
+  if (!state.beepEnabled) return;
+  try {
+    const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+    if (!AudioContextClass) return;
+    if (!audioCtx) audioCtx = new AudioContextClass();
+    if (audioCtx.state === "suspended") audioCtx.resume();
+
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    osc.connect(gain);
+    gain.connect(audioCtx.destination);
+
+    if (type === "success") {
+      osc.type = "sine";
+      osc.frequency.setValueAtTime(1760, audioCtx.currentTime);
+      gain.gain.setValueAtTime(0.15, audioCtx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + 0.11);
+      osc.start();
+      osc.stop(audioCtx.currentTime + 0.12);
+    } else if (type === "checkout") {
+      osc.type = "sine";
+      osc.frequency.setValueAtTime(1046, audioCtx.currentTime);
+      osc.frequency.setValueAtTime(1568, audioCtx.currentTime + 0.08);
+      gain.gain.setValueAtTime(0.16, audioCtx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + 0.22);
+      osc.start();
+      osc.stop(audioCtx.currentTime + 0.23);
+    } else if (type === "new") {
+      osc.type = "triangle";
+      osc.frequency.setValueAtTime(880, audioCtx.currentTime);
+      osc.frequency.setValueAtTime(1320, audioCtx.currentTime + 0.08);
+      gain.gain.setValueAtTime(0.15, audioCtx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + 0.18);
+      osc.start();
+      osc.stop(audioCtx.currentTime + 0.19);
+    } else {
+      osc.type = "sawtooth";
+      osc.frequency.setValueAtTime(300, audioCtx.currentTime);
+      gain.gain.setValueAtTime(0.12, audioCtx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + 0.2);
+      osc.start();
+      osc.stop(audioCtx.currentTime + 0.21);
+    }
+  } catch (_) {}
+}
+
+function vibrateFeedback(pattern = 100) {
+  if ("vibrate" in navigator) {
+    try {
+      navigator.vibrate(pattern);
+    } catch (_) {}
+  }
+}
+
+function showToast(message, variant = "success") {
+  const container = document.getElementById("toast-container");
+  const colors = {
+    success: "bg-pine-900 text-paper border-teal-600",
+    error: "bg-rose-700 text-white border-rose-500",
+    info: "bg-stone-800 text-paper border-stone-600",
+    warning: "bg-amber-400 text-pine-950 border-amber-500",
+  };
+  const toast = document.createElement("div");
+  toast.className = `pointer-events-auto px-4 py-3 rounded-2xl border shadow-lg text-xs sm:text-sm font-bold animate-slide-up flex items-center justify-between gap-2 ${colors[variant] || colors.info}`;
+  toast.innerHTML = `<span>${escapeHtml(message)}</span>`;
+  container.appendChild(toast);
+  setTimeout(() => {
+    toast.classList.add("opacity-0", "transition-opacity", "duration-300");
+    setTimeout(() => toast.remove(), 300);
+  }, 3200);
+}
+
+function setSyncStatus(mode, label) {
+  const dot = document.getElementById("sync-dot");
+  const text = document.getElementById("sync-text");
+  dot.className = "w-2 h-2 rounded-full";
+  if (mode === "live") {
+    dot.classList.add("bg-emerald-400");
+  } else if (mode === "pending") {
+    dot.classList.add("bg-amber-400", "animate-pulse");
+  } else if (mode === "offline") {
+    dot.classList.add("bg-orange-400");
+  } else {
+    dot.classList.add("bg-rose-500");
+  }
+  text.textContent = label;
+}
+
+const MOVEMENT_META = {
+  VENTA_B2C: {
+    label: "Venta B2C",
+    badge: "bg-teal-50 text-teal-900 border-teal-200",
+    sign: "+",
+    amountClass: "text-teal-800",
+  },
+  VENTA_B2B: {
+    label: "Venta B2B",
+    badge: "bg-amber-50 text-amber-900 border-amber-200",
+    sign: "+",
+    amountClass: "text-amber-800",
+  },
+  GASTO_INVENTARIO: {
+    label: "Salida Gasto",
+    badge: "bg-rose-50 text-rose-800 border-rose-200",
+    sign: "-",
+    amountClass: "text-rose-700",
+  },
+  GASTO_OPERATIVO: {
+    label: "Gasto Operativo",
+    badge: "bg-orange-50 text-orange-900 border-orange-200",
+    sign: "-",
+    amountClass: "text-rose-700",
+  },
+  ENTRADA_STOCK: {
+    label: "Reposición",
+    badge: "bg-sky-50 text-sky-900 border-sky-200",
+    sign: "-",
+    amountClass: "text-sky-800",
+  },
+};
+
+// =============================================================================
+// 5. AUTENTICACIÓN PERSISTENTE, PERFIL Y GESTIÓN DE EQUIPO (ADMIN)
+// =============================================================================
+function showAuthGate(errorMessage = "") {
+  document.getElementById("splash-screen").classList.add("hidden");
+  document.getElementById("app-shell").classList.add("hidden");
+  document.getElementById("auth-screen").classList.remove("hidden");
+  const errBox = document.getElementById("login-error-box");
+  if (errorMessage) {
+    errBox.textContent = errorMessage;
+    errBox.classList.remove("hidden");
+  } else {
+    errBox.classList.add("hidden");
+  }
+}
+
+function showAppShell() {
+  document.getElementById("splash-screen").classList.add("hidden");
+  document.getElementById("auth-screen").classList.add("hidden");
+  document.getElementById("app-shell").classList.remove("hidden");
+}
+
+function stopAllListeners() {
+  if (state.unsubProducts) { state.unsubProducts(); state.unsubProducts = null; }
+  if (state.unsubMonth) { state.unsubMonth(); state.unsubMonth = null; }
+  if (state.unsubDaily) { state.unsubDaily(); state.unsubDaily = null; }
+  if (state.unsubToday) { state.unsubToday(); state.unsubToday = null; }
+  if (state.unsubTeam) { state.unsubTeam(); state.unsubTeam = null; }
+}
+
+function mapAuthError(err) {
+  const code = err?.code || "";
+  if (code === "auth/invalid-credential" || code === "auth/wrong-password" || code === "auth/user-not-found") {
+    return "Correo o contraseña incorrectos. Verifica tus datos.";
+  }
+  if (code === "auth/too-many-requests") {
+    return "Demasiados intentos fallidos. Espera un momento y reintenta.";
+  }
+  if (code === "auth/email-already-in-use") {
+    return "Ese correo ya tiene una cuenta registrada en Firebase.";
+  }
+  if (code === "auth/weak-password") {
+    return "La contraseña debe tener al menos 6 caracteres.";
+  }
+  if (code === "auth/network-request-failed") {
+    return "Sin conexión a internet para validar las credenciales.";
+  }
+  return err?.message || "No se pudo completar la autenticación.";
+}
+
+async function ensureUserProfile(user) {
+  const userRef = doc(db, "usuarios", user.uid);
+  const sysRef = doc(db, "config", "sistema");
+
+  try {
+    const userSnap = await getDoc(userRef);
+    if (userSnap.exists()) {
+      return { id: userSnap.id, ...userSnap.data() };
+    }
+
+    // Si no existe perfil aún, comprobar si es el primer usuario (bootstrap Admin)
+    const sysSnap = await getDoc(sysRef);
+    if (!sysSnap.exists()) {
+      const profile = {
+        uid: user.uid,
+        nombre: defaultNameFromEmail(user.email),
+        email: (user.email || "").toLowerCase(),
+        rol: "ADMIN",
+        activo: true,
+        dispositivoDefault: state.deviceName,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+      const batch = writeBatch(db);
+      batch.set(sysRef, {
+        adminUid: user.uid,
+        initializedAt: serverTimestamp(),
+      });
+      batch.set(userRef, profile);
+      await batch.commit();
+      showToast("¡Bienvenido! Tu cuenta quedó configurada como Administrador.");
+      return profile;
+    }
+
+    // Si ya existe sistema y este usuario fue creado en consola manualmente sin doc `usuarios`:
+    // Si coincide con adminUid, restaurar; si no, permitir acceso básico como cajero hasta que Admin lo edite
+    if (sysSnap.data()?.adminUid === user.uid) {
+      const adminProfile = {
+        uid: user.uid,
+        nombre: defaultNameFromEmail(user.email),
+        email: (user.email || "").toLowerCase(),
+        rol: "ADMIN",
+        activo: true,
+        dispositivoDefault: state.deviceName,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+      await setDoc(userRef, adminProfile);
+      return adminProfile;
+    }
+
+    return {
+      uid: user.uid,
+      nombre: defaultNameFromEmail(user.email),
+      email: (user.email || "").toLowerCase(),
+      rol: "CAJERO",
+      activo: false,
+      unauthorized: true,
+      dispositivoDefault: state.deviceName,
+    };
+  } catch (err) {
+    console.warn("Perfil de usuario desde fallback:", err);
+    return {
+      uid: user.uid,
+      nombre: defaultNameFromEmail(user.email),
+      email: (user.email || "").toLowerCase(),
+      rol: "ADMIN",
+      activo: true,
+      dispositivoDefault: state.deviceName,
+    };
+  }
+}
+
+function updateUserProfileUI() {
+  const name = getCurrentUserName();
+  const role = state.userProfile?.rol || "CAJERO";
+  const initial = name.charAt(0).toUpperCase() || "U";
+
+  document.getElementById("header-user-avatar").textContent = initial;
+  document.getElementById("header-user-name").textContent = name;
+  document.getElementById("profile-email-display").textContent = state.user?.email || "";
+  document.getElementById("profile-name-input").value = name;
+
+  const badge = document.getElementById("profile-role-badge");
+  badge.textContent = role;
+  badge.className = `px-2.5 py-1 rounded-full text-[11px] font-black ${
+    role === "ADMIN"
+      ? "bg-amber-100 text-amber-900"
+      : role === "BODEGA"
+      ? "bg-sky-100 text-sky-900"
+      : "bg-teal-100 text-teal-900"
+  }`;
+
+  const adminSection = document.getElementById("admin-team-section");
+  if (role === "ADMIN") {
+    adminSection.classList.remove("hidden");
+    subscribeTeamUsers();
+  } else {
+    adminSection.classList.add("hidden");
+    if (state.unsubTeam) {
+      state.unsubTeam();
+      state.unsubTeam = null;
+    }
+  }
+}
+
+function subscribeTeamUsers() {
+  if (state.unsubTeam) return;
+  state.unsubTeam = onSnapshot(
+    collection(db, "usuarios"),
+    (snapshot) => {
+      const list = [];
+      snapshot.forEach((docSnap) => list.push({ id: docSnap.id, ...docSnap.data() }));
+      list.sort((a, b) => (a.nombre || "").localeCompare(b.nombre || "", "es-CL"));
+      state.teamUsers = list;
+      renderTeamUsersList();
+    },
+    (err) => console.warn("Error leyendo equipo:", err)
+  );
+}
+
+function renderTeamUsersList() {
+  const container = document.getElementById("team-users-list");
+  if (state.teamUsers.length === 0) {
+    container.innerHTML = `<p class="p-4 text-center text-xs text-stone-400">Aún no hay otros usuarios registrados.</p>`;
+    return;
+  }
+
+  container.innerHTML = state.teamUsers
+    .map((u) => {
+      const isSelf = u.uid === state.user?.uid;
+      const isActive = u.activo !== false;
+      return `
+        <div class="p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 ${isActive ? "" : "bg-stone-50 opacity-75"}">
+          <div class="min-w-0">
+            <div class="flex items-center gap-1.5">
+              <p class="font-extrabold text-sm text-stone-900 truncate">${escapeHtml(u.nombre || "Sin nombre")}</p>
+              ${isSelf ? `<span class="px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 text-[10px] font-bold">Tú</span>` : ""}
+              ${!isActive ? `<span class="px-1.5 py-0.5 rounded bg-rose-100 text-rose-700 text-[10px] font-bold">Pausado</span>` : ""}
+            </div>
+            <p class="text-xs text-stone-500 truncate">${escapeHtml(u.email)} · ${escapeHtml(u.dispositivoDefault || "Caja 1")}</p>
+          </div>
+          <div class="flex items-center gap-1.5 shrink-0">
+            <select data-user-role="${escapeHtml(u.uid)}" ${isSelf ? "disabled" : ""}
+              class="text-xs font-bold bg-paper border border-stone-300 rounded-lg px-2 py-1 outline-none ${isSelf ? "opacity-60 cursor-not-allowed" : ""}">
+              <option value="ADMIN" ${u.rol === "ADMIN" ? "selected" : ""}>Admin</option>
+              <option value="CAJERO" ${u.rol === "CAJERO" ? "selected" : ""}>Cajero</option>
+              <option value="BODEGA" ${u.rol === "BODEGA" ? "selected" : ""}>Bodega</option>
+            </select>
+            ${
+              isSelf
+                ? ""
+                : `<button type="button" data-toggle-user="${escapeHtml(u.uid)}" data-next-active="${isActive ? "false" : "true"}"
+                    class="px-2.5 py-1 rounded-lg text-xs font-bold border transition ${
+                      isActive
+                        ? "bg-rose-50 hover:bg-rose-100 text-rose-700 border-rose-200"
+                        : "bg-teal-50 hover:bg-teal-100 text-teal-800 border-teal-200"
+                    }">
+                    ${isActive ? "Pausar" : "Activar"}
+                  </button>`
+            }
+          </div>
+        </div>`;
+    })
+    .join("");
+}
+
+async function handleLoginGateSubmit(e) {
+  e.preventDefault();
+  const email = document.getElementById("login-email").value.trim();
+  const password = document.getElementById("login-password").value;
+  const remember = document.getElementById("login-remember").checked;
+  const chosenDevice = document.getElementById("login-device").value;
+  const submitBtn = document.getElementById("btn-login-submit");
+  const errBox = document.getElementById("login-error-box");
+
+  errBox.classList.add("hidden");
+  submitBtn.disabled = true;
+  submitBtn.textContent = "Ingresando...";
+
+  try {
+    state.deviceName = chosenDevice;
+    localStorage.setItem("controlpos_device", chosenDevice);
+    syncDeviceSelectorUI();
+
+    await setPersistence(
+      auth,
+      remember ? browserLocalPersistence : browserSessionPersistence
+    );
+    await signInWithEmailAndPassword(auth, email, password);
+    document.getElementById("login-password").value = "";
+  } catch (err) {
+    errBox.textContent = mapAuthError(err);
+    errBox.classList.remove("hidden");
+  } finally {
+    submitBtn.disabled = false;
+    submitBtn.textContent = "Ingresar al Sistema";
+  }
+}
+
+async function handleCreateTeamUser(e) {
+  e.preventDefault();
+  if (state.userProfile?.rol !== "ADMIN") {
+    showToast("Solo el Administrador puede crear usuarios.", "warning");
+    return;
+  }
+
+  const nombre = document.getElementById("new-user-name").value.trim();
+  const email = document.getElementById("new-user-email").value.trim().toLowerCase();
+  const password = document.getElementById("new-user-password").value;
+  const rol = document.getElementById("new-user-role").value;
+  const dispositivoDefault = document.getElementById("new-user-device").value;
+  const btn = document.getElementById("btn-create-user-submit");
+
+  if (!nombre || !email || password.length < 6) {
+    showToast("Completa nombre, correo y contraseña de al menos 6 caracteres.", "warning");
+    return;
+  }
+
+  btn.disabled = true;
+  btn.textContent = "Creando cuenta...";
+
+  try {
+    // 1) Crear cuenta en Firebase Auth usando app secundaria (no cierra la sesión del Admin)
+    const secondaryAuth = getSecondaryAuth();
+    const cred = await createUserWithEmailAndPassword(secondaryAuth, email, password);
+    const newUid = cred.user.uid;
+    await signOut(secondaryAuth);
+
+    // 2) Guardar perfil y rol en Firestore usando la sesión Admin principal
+    await setDoc(doc(db, "usuarios", newUid), {
+      uid: newUid,
+      nombre,
+      email,
+      rol,
+      activo: true,
+      dispositivoDefault,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+
+    e.target.reset();
+    playBeep("success");
+    showToast(`Usuario "${nombre}" creado. Ya puede iniciar sesión en su celular.`);
+  } catch (err) {
+    showToast(mapAuthError(err), "error");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "+ Crear Cuenta de Usuario";
+  }
+}
+
+async function handleUpdateOwnProfile(e) {
+  e.preventDefault();
+  if (!state.user) return;
+  const newName = document.getElementById("profile-name-input").value.trim();
+  if (!newName) return;
+
+  try {
+    await updateDoc(doc(db, "usuarios", state.user.uid), {
+      nombre: newName,
+      updatedAt: serverTimestamp(),
+    });
+    state.userProfile = { ...(state.userProfile || {}), nombre: newName };
+    updateUserProfileUI();
+    showToast("Nombre de usuario actualizado.");
+  } catch (err) {
+    handleFirestoreError("perfil", err);
+  }
+}
+
+function initAuthObserver() {
+  onAuthStateChanged(auth, async (user) => {
+    if (!user) {
+      state.user = null;
+      state.userProfile = null;
+      stopAllListeners();
+      if (state.scannerRunning) await stopScanner();
+      showAuthGate();
+      return;
+    }
+
+    state.user = user;
+    const profile = await ensureUserProfile(user);
+
+    if (profile.activo === false) {
+      await signOut(auth);
+      showAuthGate(
+        profile.unauthorized
+          ? "Esta cuenta no está autorizada en el equipo. Pide al Administrador que te cree desde 'Cuenta & Equipo'."
+          : "Tu cuenta se encuentra pausada por el Administrador."
+      );
+      return;
+    }
+
+    state.userProfile = profile;
+    if (!localStorage.getItem("controlpos_device") && profile.dispositivoDefault) {
+      state.deviceName = profile.dispositivoDefault;
+      localStorage.setItem("controlpos_device", state.deviceName);
+      syncDeviceSelectorUI();
+    }
+
+    updateUserProfileUI();
+    showAppShell();
+    startRealtimeListeners();
+    if (!navigator.onLine) {
+      setSyncStatus("offline", "Offline");
+    }
+  });
+}
+
+// =============================================================================
+// 6. ESCUCHAS EN TIEMPO REAL (onSnapshot) DE FIRESTORE
+// =============================================================================
+function handleFirestoreError(context, err) {
+  console.error(`Error Firestore (${context}):`, err);
+  if (err?.code === "permission-denied") {
+    setSyncStatus("error", "Sin permiso");
+    showToast(
+      "Permiso denegado en Firestore. Verifica haber publicado las nuevas firestore.rules.",
+      "warning"
+    );
+  } else if (!navigator.onLine) {
+    setSyncStatus("offline", "Offline");
+  } else {
+    setSyncStatus("error", "Error sync");
+    showToast(`Error (${context}): ${err.message}`, "error");
+  }
+}
+
+function updateSnapshotSyncBadge(snapshot) {
+  if (!navigator.onLine) {
+    setSyncStatus("offline", "Offline");
+  } else if (snapshot.metadata.hasPendingWrites) {
+    setSyncStatus("pending", "Sincronizando");
+  } else if (snapshot.metadata.fromCache) {
+    setSyncStatus("pending", "Caché local");
+  } else {
+    setSyncStatus("live", "En vivo");
+  }
+}
+
+function startRealtimeListeners() {
+  if (!state.user) return;
+
+  if (state.unsubProducts) state.unsubProducts();
+  state.unsubProducts = onSnapshot(
+    collection(db, "productos"),
+    { includeMetadataChanges: true },
+    (snapshot) => {
+      updateSnapshotSyncBadge(snapshot);
+      state.productsMap.clear();
+      const list = [];
+      snapshot.forEach((docSnap) => {
+        const data = { id: docSnap.id, ...docSnap.data() };
+        state.productsMap.set(docSnap.id, data);
+        list.push(data);
+      });
+      list.sort((a, b) => (a.nombre || "").localeCompare(b.nombre || "", "es-CL"));
+      state.productsList = list;
+
+      renderInventory();
+      if (state.selectedProductCode && state.productsMap.has(state.selectedProductCode)) {
+        renderScannedProductCard(state.productsMap.get(state.selectedProductCode));
+      }
+      renderCart();
+      renderFinances();
+    },
+    (err) => handleFirestoreError("productos", err)
+  );
+
+  subscribeMonthMovements(state.selectedMonth);
+  subscribeDailyMovements(state.selectedDate);
+  subscribeTodayMovements();
+}
+
+function subscribeMonthMovements(mesAnio) {
+  if (!state.user) return;
+  if (state.unsubMonth) state.unsubMonth();
+
+  const q = query(collection(db, "movimientos"), where("mesAnio", "==", mesAnio));
+  state.unsubMonth = onSnapshot(
+    q,
+    { includeMetadataChanges: true },
+    (snapshot) => {
+      updateSnapshotSyncBadge(snapshot);
+      const list = [];
+      snapshot.forEach((docSnap) => list.push({ id: docSnap.id, ...docSnap.data() }));
+      list.sort((a, b) => timestampToMillis(b.fecha) - timestampToMillis(a.fecha));
+      state.monthMovements = list;
+      renderFinances();
+    },
+    (err) => handleFirestoreError("finanzas-mes", err)
+  );
+}
+
+function subscribeDailyMovements(fechaDia) {
+  if (!state.user) return;
+  if (state.unsubDaily) state.unsubDaily();
+
+  const q = query(collection(db, "movimientos"), where("fechaDia", "==", fechaDia));
+  state.unsubDaily = onSnapshot(
+    q,
+    { includeMetadataChanges: true },
+    (snapshot) => {
+      updateSnapshotSyncBadge(snapshot);
+      const list = [];
+      snapshot.forEach((docSnap) => list.push({ id: docSnap.id, ...docSnap.data() }));
+      list.sort((a, b) => timestampToMillis(b.fecha) - timestampToMillis(a.fecha));
+      state.dailyMovements = list;
+      renderDailySummary();
+    },
+    (err) => handleFirestoreError("cierre-diario", err)
+  );
+}
+
+function subscribeTodayMovements() {
+  if (!state.user) return;
+  if (state.unsubToday) state.unsubToday();
+
+  const todayStr = getLocalDateStr();
+  const q = query(collection(db, "movimientos"), where("fechaDia", "==", todayStr));
+  state.unsubToday = onSnapshot(
+    q,
+    (snapshot) => {
+      const list = [];
+      snapshot.forEach((docSnap) => list.push({ id: docSnap.id, ...docSnap.data() }));
+      list.sort((a, b) => timestampToMillis(b.fecha) - timestampToMillis(a.fecha));
+      state.todayMovements = list;
+      renderRecentHomeMovements();
+    },
+    (err) => handleFirestoreError("hoy", err)
+  );
+}
+
+// =============================================================================
+// 7. OPERACIONES ATÓMICAS DE STOCK (INDIVIDUAL Y CARRITO MULTI-PRODUCTO)
+// =============================================================================
+function buildMovementDoc({
+  now,
+  tipo,
+  productoCodigo,
+  productoNombre,
+  cantidad,
+  montoTotal,
+  clienteEmpresa = "",
+  rutCliente = "",
+  documentoRef = "",
+  nota = "",
+}) {
+  return {
+    fecha: serverTimestamp(),
+    fechaDia: getLocalDateStr(now),
+    mesAnio: getLocalMonthStr(now),
+    tipo,
+    productoCodigo,
+    productoNombre,
+    cantidad,
+    montoTotal,
+    clienteEmpresa: clienteEmpresa.trim(),
+    rutCliente: rutCliente.trim(),
+    documentoRef: documentoRef.trim(),
+    nota: nota.trim(),
+    dispositivoUsuario: state.deviceName,
+    usuarioNombre: getCurrentUserName(),
+    usuarioUid: state.user?.uid || "",
+  };
+}
+
+async function executeStockOperation({
+  codigo,
+  tipo,
+  cantidad,
+  montoTotal,
+  clienteEmpresa = "",
+  rutCliente = "",
+  documentoRef = "",
+  nota = "",
+}) {
+  const qty = Math.max(1, Math.round(Number(cantidad)));
+  const total = Math.max(0, Math.round(Number(montoTotal)));
+  const isEntry = tipo === "ENTRADA_STOCK";
+  const stockDelta = isEntry ? qty : -qty;
+
+  const now = new Date();
+  const prodRef = doc(db, "productos", codigo);
+  const movRef = doc(collection(db, "movimientos"));
+
+  if (navigator.onLine) {
+    try {
+      await runTransaction(db, async (tx) => {
+        const prodSnap = await tx.get(prodRef);
+        if (!prodSnap.exists()) {
+          throw new Error("El producto ya no existe en el inventario.");
+        }
+        const prodData = prodSnap.data();
+        const currentStock = Number(prodData.stockActual) || 0;
+        const newStock = currentStock + stockDelta;
+
+        if (!isEntry && newStock < 0) {
+          throw new Error(`Stock insuficiente (${currentStock} disp.). No puedes descontar ${qty} u.`);
+        }
+
+        tx.update(prodRef, { stockActual: newStock, updatedAt: serverTimestamp() });
+        tx.set(
+          movRef,
+          buildMovementDoc({
+            now,
+            tipo,
+            productoCodigo: codigo,
+            productoNombre: prodData.nombre || codigo,
+            cantidad: qty,
+            montoTotal: total,
+            clienteEmpresa,
+            rutCliente,
+            documentoRef,
+            nota,
+          })
+        );
+      });
+      return true;
+    } catch (err) {
+      const isOfflineErr =
+        err?.code === "unavailable" ||
+        (err?.code === "failed-precondition" &&
+          String(err?.message || "").toLowerCase().includes("offline"));
+      if (!isOfflineErr) throw err;
+    }
+  }
+
+  // Fallback Offline atómico con IndexedDB
+  const cachedProd = state.productsMap.get(codigo);
+  if (!cachedProd) throw new Error("Producto no disponible en caché offline.");
+  if (!isEntry && (Number(cachedProd.stockActual) || 0) - qty < 0) {
+    throw new Error(`Stock insuficiente en caché local (${cachedProd.stockActual} disp.).`);
+  }
+
+  const batch = writeBatch(db);
+  batch.update(prodRef, { stockActual: increment(stockDelta), updatedAt: serverTimestamp() });
+  batch.set(
+    movRef,
+    buildMovementDoc({
+      now,
+      tipo,
+      productoCodigo: codigo,
+      productoNombre: cachedProd.nombre || codigo,
+      cantidad: qty,
+      montoTotal: total,
+      clienteEmpresa,
+      rutCliente,
+      documentoRef,
+      nota,
+    })
+  );
+  batch.commit().catch((e) => console.warn("Error cola offline:", e));
+  showToast("Guardado en modo Offline. Se sincronizará al volver señal.", "warning");
+  return true;
+}
+
+// Cobro Atómico Multi-Producto del Carrito
+async function checkoutCart() {
+  if (state.cart.length === 0) return;
+
+  const tipo = state.cartChannel === "B2B" ? "VENTA_B2B" : "VENTA_B2C";
+  const clienteEmpresa = tipo === "VENTA_B2B" ? document.getElementById("cart-cliente-empresa").value.trim() : "";
+  const rutCliente = tipo === "VENTA_B2B" ? document.getElementById("cart-rut-cliente").value.trim() : "";
+  const documentoRef =
+    tipo === "VENTA_B2B"
+      ? document.getElementById("cart-b2b-factura").value.trim() || document.getElementById("cart-doc-ref").value.trim()
+      : document.getElementById("cart-doc-ref").value.trim();
+  const baseNota = document.getElementById("cart-nota").value.trim();
+  const cartItems = state.cart.map((i) => ({ ...i }));
+  const totalSale = cartItems.reduce((sum, i) => sum + i.cantidad * i.precioUnitario, 0);
+  const now = new Date();
+  const notaFinal = cartItems.length > 1
+    ? (baseNota ? `Carrito (${cartItems.length} ítems) - ${baseNota}` : `Venta carrito (${cartItems.length} ítems)`).slice(0, 250)
+    : baseNota;
+
+  const btn = document.getElementById("btn-checkout-cart");
+  btn.disabled = true;
+  btn.textContent = "Procesando...";
+
+  try {
+    if (navigator.onLine) {
+      try {
+        await runTransaction(db, async (tx) => {
+          // 1) Leer todos los productos del carrito primero (regla de Firestore Transactions)
+          const snapshots = [];
+          for (const item of cartItems) {
+            const ref = doc(db, "productos", item.codigo);
+            const snap = await tx.get(ref);
+            if (!snap.exists()) {
+              throw new Error(`El producto "${item.nombre}" ya no existe.`);
+            }
+            const currentStock = Number(snap.data().stockActual) || 0;
+            if (currentStock < item.cantidad) {
+              throw new Error(
+                `Stock insuficiente para "${snap.data().nombre}" (quedan ${currentStock}, pides ${item.cantidad}).`
+              );
+            }
+            snapshots.push({ ref, data: snap.data(), item });
+          }
+
+          // 2) Aplicar todas las rebajas y movimientos atómicamente
+          for (const { ref, data, item } of snapshots) {
+            const newStock = (Number(data.stockActual) || 0) - item.cantidad;
+            tx.update(ref, { stockActual: newStock, updatedAt: serverTimestamp() });
+            const movRef = doc(collection(db, "movimientos"));
+            tx.set(
+              movRef,
+              buildMovementDoc({
+                now,
+                tipo,
+                productoCodigo: item.codigo,
+                productoNombre: data.nombre || item.nombre,
+                cantidad: item.cantidad,
+                montoTotal: item.cantidad * item.precioUnitario,
+                clienteEmpresa,
+                rutCliente,
+                documentoRef,
+                nota: notaFinal,
+              })
+            );
+          }
+        });
+      } catch (err) {
+        const isOfflineErr =
+          err?.code === "unavailable" ||
+          (err?.code === "failed-precondition" &&
+            String(err?.message || "").toLowerCase().includes("offline"));
+        if (!isOfflineErr) throw err;
+
+        // Caer a batch offline si se perdió la red justo al cobrar
+        commitOfflineCartBatch(cartItems, { now, tipo, clienteEmpresa, rutCliente, documentoRef, notaFinal });
+      }
+    } else {
+      commitOfflineCartBatch(cartItems, { now, tipo, clienteEmpresa, rutCliente, documentoRef, notaFinal });
+    }
+
+    // Limpiar carrito y campos
+    state.cart = [];
+    document.getElementById("cart-cliente-empresa").value = "";
+    document.getElementById("cart-rut-cliente").value = "";
+    document.getElementById("cart-b2b-factura").value = "";
+    document.getElementById("cart-doc-ref").value = "";
+    document.getElementById("cart-nota").value = "";
+    document.getElementById("cart-cash-received").value = "";
+    renderCart();
+
+    playBeep("checkout");
+    vibrateFeedback([80, 50, 120]);
+    showToast(`¡Venta cobrada! ${cartItems.length} producto(s) · ${formatCLP(totalSale)}`);
+  } catch (err) {
+    playBeep("error");
+    showToast(err.message || "Error al cobrar el carrito.", "error");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "✅ Cobrar Carrito";
+  }
+}
+
+function commitOfflineCartBatch(cartItems, meta) {
+  for (const item of cartItems) {
+    const cached = state.productsMap.get(item.codigo);
+    if (!cached || (Number(cached.stockActual) || 0) < item.cantidad) {
+      throw new Error(`Stock insuficiente en caché local para "${item.nombre}".`);
+    }
+  }
+  const batch = writeBatch(db);
+  for (const item of cartItems) {
+    const ref = doc(db, "productos", item.codigo);
+    batch.update(ref, { stockActual: increment(-item.cantidad), updatedAt: serverTimestamp() });
+    const movRef = doc(collection(db, "movimientos"));
+    batch.set(
+      movRef,
+      buildMovementDoc({
+        now: meta.now,
+        tipo: meta.tipo,
+        productoCodigo: item.codigo,
+        productoNombre: item.nombre,
+        cantidad: item.cantidad,
+        montoTotal: item.cantidad * item.precioUnitario,
+        clienteEmpresa: meta.clienteEmpresa,
+        rutCliente: meta.rutCliente,
+        documentoRef: meta.documentoRef,
+        nota: meta.notaFinal,
+      })
+    );
+  }
+  batch.commit().catch((e) => console.warn("Error cola carrito offline:", e));
+  showToast("Carrito guardado Offline. Se sincronizará al volver señal.", "warning");
+}
+
+// =============================================================================
+// 8. GESTIÓN DEL CARRITO MULTI-PRODUCTO (UI & INTERACCIONES)
+// =============================================================================
+function addToCart(product, qtyToAdd = 1) {
+  if (!product) return;
+  const stock = Number(product.stockActual) || 0;
+  if (stock <= 0) {
+    playBeep("error");
+    showToast(`"${product.nombre}" está agotado (stock 0).`, "warning");
+    return;
+  }
+
+  const existing = state.cart.find((i) => i.codigo === product.codigo);
+  const unitPrice =
+    state.cartChannel === "B2B"
+      ? Number(product.precioVentaB2B) || Number(product.precioVentaB2C) || 0
+      : Number(product.precioVentaB2C) || 0;
+
+  if (existing) {
+    if (existing.cantidad + qtyToAdd > stock) {
+      playBeep("error");
+      showToast(`Stock máximo alcanzado para "${product.nombre}" (${stock} disp.).`, "warning");
+      return;
+    }
+    existing.cantidad += qtyToAdd;
+  } else {
+    state.cart.push({
+      codigo: product.codigo,
+      nombre: product.nombre,
+      cantidad: Math.min(qtyToAdd, stock),
+      precioUnitario: unitPrice,
+    });
+  }
+
+  playBeep("success");
+  vibrateFeedback(70);
+  renderCart();
+  showToast(`+${qtyToAdd} ${product.nombre} en carrito`, "info");
+}
+
+function setCartChannel(channel) {
+  state.cartChannel = channel;
+  const btnB2C = document.getElementById("btn-cart-b2c");
+  const btnB2B = document.getElementById("btn-cart-b2b");
+  const b2bBox = document.getElementById("cart-b2b-fields");
+
+  if (channel === "B2C") {
+    btnB2C.className = "py-2 rounded-lg text-xs sm:text-sm font-extrabold bg-white text-teal-800 shadow-xs transition";
+    btnB2B.className = "py-2 rounded-lg text-xs sm:text-sm font-bold text-stone-500 hover:text-stone-800 transition";
+    b2bBox.classList.add("hidden");
+  } else {
+    btnB2B.className = "py-2 rounded-lg text-xs sm:text-sm font-extrabold bg-white text-amber-800 shadow-xs transition";
+    btnB2C.className = "py-2 rounded-lg text-xs sm:text-sm font-bold text-stone-500 hover:text-stone-800 transition";
+    b2bBox.classList.remove("hidden");
+  }
+
+  // Actualizar precios sugeridos en ítems del carrito según B2C/B2B
+  state.cart.forEach((item) => {
+    const prod = state.productsMap.get(item.codigo);
+    if (!prod) return;
+    item.precioUnitario =
+      channel === "B2B"
+        ? Number(prod.precioVentaB2B) || Number(prod.precioVentaB2C) || 0
+        : Number(prod.precioVentaB2C) || 0;
+  });
+  renderCart();
+}
+
+function updateCartChangeCalc() {
+  const total = state.cart.reduce((s, i) => s + i.cantidad * i.precioUnitario, 0);
+  const cash = Math.max(0, Math.round(Number(document.getElementById("cart-cash-received").value) || 0));
+  const changeEl = document.getElementById("cart-change-output");
+  if (!cash) {
+    changeEl.textContent = "$0";
+    changeEl.className = "text-xl font-black text-stone-400";
+    return;
+  }
+  const diff = cash - total;
+  changeEl.textContent = diff >= 0 ? formatCLP(diff) : `Faltan ${formatCLP(Math.abs(diff))}`;
+  changeEl.className = `text-xl font-black ${diff >= 0 ? "text-teal-800" : "text-rose-600"}`;
+}
+
+function renderCart() {
+  const card = document.getElementById("pos-cart-card");
+  const navBadge = document.getElementById("nav-cart-badge");
+  const totalUnits = state.cart.reduce((s, i) => s + i.cantidad, 0);
+
+  if (state.cart.length === 0) {
+    card.classList.add("hidden");
+    navBadge.classList.add("hidden");
+    return;
+  }
+
+  card.classList.remove("hidden");
+  navBadge.textContent = totalUnits;
+  navBadge.classList.remove("hidden");
+  document.getElementById("cart-count-pill").textContent = `${totalUnits} u.`;
+
+  const listEl = document.getElementById("cart-items-list");
+  let grandTotal = 0;
+
+  listEl.innerHTML = state.cart
+    .map((item, idx) => {
+      const prod = state.productsMap.get(item.codigo);
+      const stockDisp = prod ? Number(prod.stockActual) || 0 : 9999;
+      const lineTotal = item.cantidad * item.precioUnitario;
+      grandTotal += lineTotal;
+
+      return `
+        <div class="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div class="min-w-0">
+            <p class="font-extrabold text-sm text-stone-900 truncate">${escapeHtml(item.nombre)}</p>
+            <p class="text-[11px] text-stone-500">Stock disp: <strong>${stockDisp}</strong> · ${escapeHtml(item.codigo)}</p>
+          </div>
+          <div class="flex items-center justify-between sm:justify-end gap-2">
+            <!-- Qty stepper -->
+            <div class="flex items-center border border-stone-300 rounded-lg overflow-hidden bg-white">
+              <button type="button" data-cart-dec="${idx}" class="px-2.5 py-1 bg-sand hover:bg-stone-200 font-black text-stone-700 text-xs">−</button>
+              <span class="px-2.5 text-xs font-extrabold text-stone-900">${item.cantidad}</span>
+              <button type="button" data-cart-inc="${idx}" class="px-2.5 py-1 bg-sand hover:bg-stone-200 font-black text-stone-700 text-xs">+</button>
+            </div>
+
+            <!-- Editable unit price -->
+            <input type="number" min="0" step="1" data-cart-price="${idx}" value="${item.precioUnitario}"
+              class="w-20 px-2 py-1 rounded-lg border border-stone-300 text-right font-bold text-xs outline-none focus:border-teal-600" />
+
+            <!-- Subtotal -->
+            <span class="w-20 text-right font-black text-sm text-teal-900">${formatCLP(lineTotal)}</span>
+
+            <!-- Remove -->
+            <button type="button" data-cart-del="${idx}" class="p-1 text-stone-400 hover:text-rose-600 font-bold text-xs">✕</button>
+          </div>
+        </div>`;
+    })
+    .join("");
+
+  document.getElementById("cart-total-display").textContent = formatCLP(grandTotal);
+  updateCartChangeCalc();
+}
+
+// =============================================================================
+// 9. LECTOR DUAL (BARRAS COMERCIALES + QR) CON html5-qrcode
+// =============================================================================
+function getSupportedFormats() {
+  if (typeof Html5QrcodeSupportedFormats === "undefined") return undefined;
+  return [
+    Html5QrcodeSupportedFormats.EAN_13,
+    Html5QrcodeSupportedFormats.EAN_8,
+    Html5QrcodeSupportedFormats.UPC_A,
+    Html5QrcodeSupportedFormats.UPC_E,
+    Html5QrcodeSupportedFormats.CODE_128,
+    Html5QrcodeSupportedFormats.CODE_39,
+    Html5QrcodeSupportedFormats.QR_CODE,
+  ];
+}
+
+async function startScanner() {
+  if (typeof Html5Qrcode === "undefined") {
+    showToast("La librería del escáner aún está cargando. Reintenta.", "warning");
+    return;
+  }
+
+  const wrapper = document.getElementById("scanner-viewport-wrapper");
+  const btn = document.getElementById("btn-toggle-scanner");
+  const label = document.getElementById("btn-scanner-label");
+
+  wrapper.classList.remove("hidden");
+  btn.disabled = true;
+  label.textContent = "Iniciando cámara...";
+
+  try {
+    if (!state.html5QrCode) {
+      state.html5QrCode = new Html5Qrcode("scanner-reader", {
+        formatsToSupport: getSupportedFormats(),
+        useBarCodeDetectorIfSupported: true,
+        verbose: false,
+      });
+    }
+
+    const qrboxFunction = (viewfinderWidth, viewfinderHeight) => {
+      const width = Math.min(Math.floor(viewfinderWidth * 0.88), 340);
+      const height = Math.min(Math.floor(viewfinderHeight * 0.5), 165);
+      return { width: Math.max(width, 200), height: Math.max(height, 110) };
+    };
+
+    const baseConfig = { fps: 12, qrbox: qrboxFunction, aspectRatio: 1.333, disableFlip: false };
+    const highSpecConfig = {
+      ...baseConfig,
+      videoConstraints: {
+        facingMode: { exact: "environment" },
+        width: { ideal: 1280 },
+        height: { ideal: 720 },
+        advanced: [{ focusMode: "continuous" }],
+      },
+    };
+
+    try {
+      await state.html5QrCode.start({ facingMode: "environment" }, highSpecConfig, onCodeScanned, () => {});
+    } catch (_) {
+      await state.html5QrCode.start({ facingMode: "environment" }, baseConfig, onCodeScanned, () => {});
+    }
+
+    state.scannerRunning = true;
+    btn.classList.remove("bg-teal-700", "hover:bg-teal-800");
+    btn.classList.add("bg-rose-600", "hover:bg-rose-700");
+    label.textContent = "Detener Cámara";
+    checkTorchCapability();
+  } catch (err) {
+    console.error("Error cámara:", err);
+    wrapper.classList.add("hidden");
+    label.textContent = "Escanear Código (Barras / QR)";
+    showToast("No se pudo abrir la cámara. Verifica permisos HTTPS o usa ingreso manual.", "error");
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function stopScanner() {
+  const wrapper = document.getElementById("scanner-viewport-wrapper");
+  const btn = document.getElementById("btn-toggle-scanner");
+  const label = document.getElementById("btn-scanner-label");
+  const torchBtn = document.getElementById("btn-torch");
+
+  if (state.html5QrCode && state.scannerRunning) {
+    try {
+      await state.html5QrCode.stop();
+    } catch (_) {}
+  }
+  state.scannerRunning = false;
+  state.torchOn = false;
+  wrapper.classList.add("hidden");
+  torchBtn.classList.add("hidden");
+  btn.classList.remove("bg-rose-600", "hover:bg-rose-700");
+  btn.classList.add("bg-teal-700", "hover:bg-teal-800");
+  label.textContent = "Escanear Código (Barras / QR)";
+}
+
+function checkTorchCapability() {
+  const torchBtn = document.getElementById("btn-torch");
+  try {
+    const caps = state.html5QrCode?.getRunningTrackCapabilities?.();
+    torchBtn.classList.toggle("hidden", !(caps && caps.torch));
+  } catch (_) {
+    torchBtn.classList.add("hidden");
+  }
+}
+
+async function toggleTorch() {
+  if (!state.html5QrCode || !state.scannerRunning) return;
+  try {
+    state.torchOn = !state.torchOn;
+    await state.html5QrCode.applyVideoConstraints({ advanced: [{ torch: state.torchOn }] });
+    document.getElementById("btn-torch").textContent = state.torchOn ? "💡 Apagar" : "🔦 Luz";
+  } catch (_) {
+    showToast("Linterna no soportada en este equipo.", "info");
+  }
+}
+
+function onCodeScanned(decodedText, decodedResult) {
+  const code = sanitizeCode(decodedText);
+  if (!code) return;
+
+  const now = Date.now();
+  if (code === state.lastScanCode && now - state.lastScanTime < 1600) return;
+  state.lastScanCode = code;
+  state.lastScanTime = now;
+
+  const formatName = decodedResult?.result?.format?.formatName || "";
+  processScannedCode(code, formatName);
+}
+
+async function processScannedCode(rawCode, formatName = "") {
+  const code = sanitizeCode(rawCode);
+  if (!code) return;
+
+  let product = state.productsMap.get(code);
+  if (!product) {
+    try {
+      const snap = await getDoc(doc(db, "productos", code));
+      if (snap.exists()) product = { id: snap.id, ...snap.data() };
+    } catch (_) {}
+  }
+
+  if (product) {
+    state.selectedProductCode = product.codigo || product.id;
+    renderScannedProductCard(product);
+
+    if (state.autoCartMode) {
+      // Modo Carrito Continuo: suma directo al carrito sin detener la cámara
+      addToCart(product, 1);
+    } else {
+      playBeep("success");
+      vibrateFeedback(100);
+      document.getElementById("scanned-product-card").scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+  } else {
+    playBeep("new");
+    vibrateFeedback([80, 60, 80]);
+    if (state.scannerRunning) await stopScanner();
+    openProductModal(null, {
+      prefillCode: code,
+      prefillType: detectCodeType(code, formatName),
+      detectedNew: true,
+    });
+  }
+}
+
+// =============================================================================
+// 10. RENDERIZADO: TARJETA PRODUCTO ESCANEADO Y ACTIVIDAD RECIENTE
+// =============================================================================
+function renderScannedProductCard(product) {
+  const card = document.getElementById("scanned-product-card");
+  card.classList.remove("hidden");
+
+  const stock = Number(product.stockActual) || 0;
+  const min = Number(product.stockMinimo) || 0;
+  const isLow = stock <= min;
+
+  document.getElementById("sp-type-badge").textContent = product.tipoCodigo || "BARRAS";
+  document.getElementById("sp-category").textContent = product.categoria || "Otros";
+  document.getElementById("sp-code").textContent = product.codigo || product.id;
+  document.getElementById("sp-name").textContent = product.nombre || "Sin nombre";
+  document.getElementById("sp-stock").textContent = stock;
+  document.getElementById("sp-stock-min").textContent = `Mín: ${min}`;
+  document.getElementById("sp-price-b2c").textContent = formatCLP(product.precioVentaB2C);
+  document.getElementById("sp-price-b2b").textContent = formatCLP(product.precioVentaB2B);
+  document.getElementById("sp-cost").textContent = formatCLP(product.precioCosto);
+
+  const stockBox = document.getElementById("sp-stock-box");
+  const stockNum = document.getElementById("sp-stock");
+  stockBox.className = `rounded-2xl p-3 border ${
+    stock === 0
+      ? "bg-rose-50 border-rose-300"
+      : isLow
+      ? "bg-amber-50 border-amber-300"
+      : "bg-paper border-stone-200"
+  }`;
+  stockNum.className = `text-xl font-black ${
+    stock === 0 ? "text-rose-600" : isLow ? "text-amber-700" : "text-stone-900"
+  }`;
+}
+
+function renderRecentHomeMovements() {
+  const container = document.getElementById("recent-movements-list");
+  const items = state.todayMovements.slice(0, 6);
+
+  if (items.length === 0) {
+    container.innerHTML = `<p class="py-4 text-center text-xs text-stone-400">Aún no hay movimientos registrados hoy.</p>`;
+    return;
+  }
+
+  container.innerHTML = items
+    .map((m) => {
+      const meta = MOVEMENT_META[m.tipo] || MOVEMENT_META.VENTA_B2C;
+      const amountDisplay =
+        m.tipo === "ENTRADA_STOCK" && (Number(m.montoTotal) || 0) === 0
+          ? `<span class="text-sky-700 font-bold">+${m.cantidad} u.</span>`
+          : `<span class="${meta.amountClass} font-extrabold">${meta.sign}${formatCLP(m.montoTotal)}</span>`;
+      const actor = [m.usuarioNombre, m.dispositivoUsuario].filter(Boolean).join(" · ");
+
+      return `
+        <div class="py-2.5 flex items-center justify-between gap-2">
+          <div class="min-w-0">
+            <div class="flex items-center gap-1.5">
+              <span class="px-1.5 py-0.5 text-[10px] font-bold rounded border ${meta.badge}">${meta.label}</span>
+              <span class="text-[11px] text-stone-400 font-mono">${formatTimeFromTimestamp(m.fecha)}</span>
+            </div>
+            <p class="font-bold text-stone-800 text-xs sm:text-sm truncate mt-0.5">
+              ${escapeHtml(m.productoNombre)} ${m.tipo !== "GASTO_OPERATIVO" ? `<span class="text-stone-400 font-normal">×${m.cantidad}</span>` : ""}
+            </p>
+          </div>
+          <div class="text-right shrink-0">
+            <div class="text-xs sm:text-sm">${amountDisplay}</div>
+            <p class="text-[10px] text-stone-400 truncate max-w-[130px]">${escapeHtml(actor)}</p>
+          </div>
+        </div>`;
+    })
+    .join("");
+}
+
+// =============================================================================
+// 11. INVENTARIO COMPLETO (RENDERIZADO + CRUD)
+// =============================================================================
+function renderInventory() {
+  const listEl = document.getElementById("inventory-list");
+  const search = (document.getElementById("inv-search").value || "").trim().toLowerCase();
+  const catFilter = document.getElementById("inv-filter-cat").value;
+  const stockFilter = document.getElementById("inv-filter-stock").value;
+
+  let lowCount = 0;
+  let outCount = 0;
+  let totalCostVal = 0;
+
+  state.productsList.forEach((p) => {
+    const s = Number(p.stockActual) || 0;
+    const min = Number(p.stockMinimo) || 0;
+    const cost = Number(p.precioCosto) || 0;
+    if (s === 0) outCount++;
+    else if (s <= min) lowCount++;
+    totalCostVal += s * cost;
+  });
+
+  document.getElementById("inv-kpi-total").textContent = state.productsList.length;
+  document.getElementById("inv-kpi-low").textContent = lowCount;
+  document.getElementById("inv-kpi-out").textContent = outCount;
+  document.getElementById("inv-kpi-value").textContent = formatCLP(totalCostVal);
+
+  const filtered = state.productsList.filter((p) => {
+    const s = Number(p.stockActual) || 0;
+    const min = Number(p.stockMinimo) || 0;
+    if (catFilter !== "ALL" && p.categoria !== catFilter) return false;
+    if (stockFilter === "OUT" && s !== 0) return false;
+    if (stockFilter === "LOW" && !(s > 0 && s <= min)) return false;
+    if (stockFilter === "OK" && s <= min) return false;
+    if (search) {
+      const hay = `${p.nombre || ""} ${p.codigo || ""} ${p.categoria || ""}`.toLowerCase();
+      if (!hay.includes(search)) return false;
+    }
+    return true;
+  });
+
+  if (filtered.length === 0) {
+    listEl.innerHTML = `
+      <div class="warm-card rounded-2xl p-8 text-center space-y-2">
+        <p class="text-stone-600 text-sm font-bold">No se encontraron productos.</p>
+        <p class="text-xs text-stone-400">Escanea un código nuevo, crea un producto manual o carga los ejemplos.</p>
+      </div>`;
+    return;
+  }
+
+  listEl.innerHTML = filtered
+    .map((p) => {
+      const stock = Number(p.stockActual) || 0;
+      const min = Number(p.stockMinimo) || 0;
+      const isOut = stock === 0;
+      const isLow = stock > 0 && stock <= min;
+
+      const stockBadge = isOut
+        ? `<span class="px-2 py-0.5 rounded-full text-[11px] font-extrabold bg-rose-100 text-rose-700 border border-rose-200">Agotado (0)</span>`
+        : isLow
+        ? `<span class="px-2 py-0.5 rounded-full text-[11px] font-extrabold bg-amber-100 text-amber-800 border border-amber-300">⚠️ Bajo: ${stock}</span>`
+        : `<span class="px-2 py-0.5 rounded-full text-[11px] font-extrabold bg-teal-50 text-teal-900 border border-teal-200">Stock: ${stock}</span>`;
+
+      return `
+        <div class="warm-card rounded-2xl ${isOut ? "border-rose-200" : isLow ? "border-amber-200" : ""} p-3.5 sm:p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div class="min-w-0 space-y-1">
+            <div class="flex flex-wrap items-center gap-1.5">
+              <span class="px-1.5 py-0.5 rounded text-[10px] font-extrabold ${p.tipoCodigo === "QR" ? "bg-amber-700 text-white" : "bg-pine-900 text-paper"}">${escapeHtml(p.tipoCodigo || "BARRAS")}</span>
+              <span class="px-2 py-0.5 rounded text-[10px] font-bold bg-sand text-stone-700">${escapeHtml(p.categoria || "Otros")}</span>
+              <span class="font-mono text-[11px] text-stone-400">${escapeHtml(p.codigo)}</span>
+            </div>
+            <h3 class="font-extrabold text-stone-900 text-sm sm:text-base truncate">${escapeHtml(p.nombre)}</h3>
+            <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+              ${stockBadge}
+              <span class="text-stone-500">B2C: <strong class="text-teal-800">${formatCLP(p.precioVentaB2C)}</strong></span>
+              <span class="text-stone-500">B2B: <strong class="text-amber-800">${formatCLP(p.precioVentaB2B)}</strong></span>
+              <span class="text-stone-400">Costo: ${formatCLP(p.precioCosto)}</span>
+            </div>
+          </div>
+
+          <div class="flex flex-wrap sm:flex-nowrap items-center gap-1.5 shrink-0">
+            <button type="button" data-action="cart" data-code="${escapeHtml(p.codigo)}"
+              class="px-2.5 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 text-pine-950 text-xs font-extrabold transition" title="Agregar al carrito">
+              🛒 +1
+            </button>
+            <button type="button" data-action="operate" data-code="${escapeHtml(p.codigo)}"
+              class="flex-1 sm:flex-none px-3 py-2 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-xs font-bold transition">
+              Operar
+            </button>
+            <button type="button" data-action="qr" data-code="${escapeHtml(p.codigo)}"
+              class="px-2.5 py-2 rounded-xl bg-sand hover:bg-stone-200 text-stone-800 text-xs font-bold transition">
+              QR
+            </button>
+            <button type="button" data-action="edit" data-code="${escapeHtml(p.codigo)}"
+              class="px-2.5 py-2 rounded-xl bg-paper hover:bg-stone-200 border border-stone-200 text-stone-700 text-xs font-bold transition">
+              Editar
+            </button>
+            <button type="button" data-action="delete" data-code="${escapeHtml(p.codigo)}"
+              class="px-2.5 py-2 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-600 text-xs font-bold transition" title="Eliminar producto">
+              🗑
+            </button>
+          </div>
+        </div>`;
+    })
+    .join("");
+}
+
+function openProductModal(product = null, opts = {}) {
+  const isEdit = Boolean(product);
+  document.getElementById("prod-is-edit").value = isEdit ? "true" : "false";
+
+  const titleEl = document.getElementById("modal-prod-title");
+  const subEl = document.getElementById("modal-prod-subtitle");
+  const codeInput = document.getElementById("prod-codigo");
+  const genBtn = document.getElementById("btn-gen-code");
+
+  if (isEdit) {
+    titleEl.textContent = "Editar Producto";
+    subEl.textContent = `Editando código ${product.codigo}`;
+    codeInput.value = product.codigo;
+    codeInput.readOnly = true;
+    codeInput.classList.add("bg-stone-100", "text-stone-500");
+    genBtn.classList.add("hidden");
+
+    document.getElementById("prod-tipo-codigo").value = product.tipoCodigo || "BARRAS";
+    document.getElementById("prod-nombre").value = product.nombre || "";
+    document.getElementById("prod-categoria").value = product.categoria || "Librería";
+    document.getElementById("prod-stock").value = Number(product.stockActual) || 0;
+    document.getElementById("prod-stock-min").value = Number(product.stockMinimo) || 5;
+    document.getElementById("prod-costo").value = Number(product.precioCosto) || 0;
+    document.getElementById("prod-b2c").value = Number(product.precioVentaB2C) || 0;
+    document.getElementById("prod-b2b").value = Number(product.precioVentaB2B) || 0;
+  } else {
+    titleEl.textContent = opts.detectedNew ? "✨ Producto Nuevo Detectado" : "Nuevo Producto";
+    subEl.textContent = opts.detectedNew
+      ? "Código leído automáticamente. Completa nombre, stock y precios."
+      : "Ingresa o genera un código para agregar al inventario.";
+
+    codeInput.value = opts.prefillCode || "";
+    codeInput.readOnly = false;
+    codeInput.classList.remove("bg-stone-100", "text-stone-500");
+    genBtn.classList.remove("hidden");
+
+    document.getElementById("prod-tipo-codigo").value = opts.prefillType || "BARRAS";
+    document.getElementById("prod-nombre").value = "";
+    document.getElementById("prod-categoria").value = "Librería";
+    document.getElementById("prod-stock").value = 1;
+    document.getElementById("prod-stock-min").value = 5;
+    document.getElementById("prod-costo").value = "";
+    document.getElementById("prod-b2c").value = "";
+    document.getElementById("prod-b2b").value = "";
+  }
+
+  openModal("modal-producto");
+  setTimeout(() => {
+    (opts.prefillCode ? document.getElementById("prod-nombre") : codeInput).focus();
+  }, 80);
+}
+
+async function handleProductFormSubmit(e) {
+  e.preventDefault();
+
+  const isEdit = document.getElementById("prod-is-edit").value === "true";
+  const codigo = sanitizeCode(document.getElementById("prod-codigo").value);
+  const nombre = document.getElementById("prod-nombre").value.trim();
+  const tipoCodigo = document.getElementById("prod-tipo-codigo").value;
+  const categoria = document.getElementById("prod-categoria").value;
+  const stockActual = Math.max(0, Math.round(Number(document.getElementById("prod-stock").value) || 0));
+  const stockMinimo = Math.max(0, Math.round(Number(document.getElementById("prod-stock-min").value) || 0));
+  const precioCosto = Math.max(0, Math.round(Number(document.getElementById("prod-costo").value) || 0));
+  const precioVentaB2C = Math.max(0, Math.round(Number(document.getElementById("prod-b2c").value) || 0));
+  const rawB2B = document.getElementById("prod-b2b").value;
+  const precioVentaB2B = rawB2B === "" ? precioVentaB2C : Math.max(0, Math.round(Number(rawB2B) || 0));
+
+  if (!codigo || !nombre) {
+    showToast("Código y nombre son obligatorios.", "warning");
+    return;
+  }
+  if (!isEdit && state.productsMap.has(codigo)) {
+    showToast("Ya existe un producto con este código. Edítalo desde Inventario.", "warning");
+    return;
+  }
+
+  const payload = {
+    nombre,
+    codigo,
+    tipoCodigo,
+    categoria,
+    stockActual,
+    stockMinimo,
+    precioCosto,
+    precioVentaB2C,
+    precioVentaB2B,
+    updatedAt: serverTimestamp(),
+  };
+
+  try {
+    await setDoc(doc(db, "productos", codigo), payload, { merge: isEdit });
+    closeModal("modal-producto");
+    playBeep("success");
+    showToast(isEdit ? "Producto actualizado en tiempo real." : `Producto "${nombre}" registrado.`);
+
+    if (state.activeTab === "escaner") {
+      state.selectedProductCode = codigo;
+      renderScannedProductCard(payload);
+    }
+  } catch (err) {
+    handleFirestoreError("guardar-producto", err);
+  }
+}
+
+async function deleteProduct(codigo) {
+  const prod = state.productsMap.get(codigo);
+  if (!prod) return;
+  if (!window.confirm(`¿Eliminar "${prod.nombre}" (${codigo}) del inventario?\n\nEl historial previo se mantiene intacto.`)) {
+    return;
+  }
+  try {
+    await deleteDoc(doc(db, "productos", codigo));
+    if (state.selectedProductCode === codigo) {
+      state.selectedProductCode = null;
+      document.getElementById("scanned-product-card").classList.add("hidden");
+    }
+    state.cart = state.cart.filter((i) => i.codigo !== codigo);
+    renderCart();
+    showToast("Producto eliminado del catálogo.", "info");
+  } catch (err) {
+    handleFirestoreError("eliminar-producto", err);
+  }
+}
+
+// =============================================================================
+// 12. MODAL DE MOVIMIENTO INDIVIDUAL (VENTA, MERMA, REPOSICIÓN)
+// =============================================================================
+function openMovementModal(mode, product) {
+  if (!product) return;
+
+  document.getElementById("mov-mode").value = mode;
+  document.getElementById("mov-prod-codigo").value = product.codigo;
+  document.getElementById("mov-cantidad").value = 1;
+  document.getElementById("mov-cliente-empresa").value = "";
+  document.getElementById("mov-rut-cliente").value = "";
+  document.getElementById("mov-b2b-factura").value = "";
+  document.getElementById("mov-doc-ref").value = "";
+  document.getElementById("mov-nota").value = "";
+
+  const titleEl = document.getElementById("mov-modal-title");
+  const prodEl = document.getElementById("mov-modal-product");
+  const saleToggle = document.getElementById("mov-sale-type-wrap");
+  const b2bFields = document.getElementById("mov-b2b-fields");
+  const mermaWrap = document.getElementById("mov-merma-reason-wrap");
+  const restockWrap = document.getElementById("mov-restock-cost-wrap");
+  const docRefWrap = document.getElementById("mov-docref-wrap");
+  const priceLabel = document.getElementById("mov-unit-price-label");
+  const priceInput = document.getElementById("mov-precio-unitario");
+  const submitBtn = document.getElementById("btn-submit-movimiento");
+
+  prodEl.textContent = `${product.nombre} · Stock actual: ${product.stockActual}`;
+  saleToggle.classList.add("hidden");
+  b2bFields.classList.add("hidden");
+  mermaWrap.classList.add("hidden");
+  restockWrap.classList.add("hidden");
+  docRefWrap.classList.remove("hidden");
+
+  if (mode === "VENTA") {
+    titleEl.textContent = "Registrar Venta Rápida";
+    saleToggle.classList.remove("hidden");
+    priceLabel.textContent = "Precio Venta Unit. (CLP)";
+    setSaleChannel("B2C", product);
+    submitBtn.className = "flex-[2] py-3 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-sm font-extrabold shadow-xs";
+    submitBtn.textContent = "Confirmar Venta";
+  } else if (mode === "GASTO_INVENTARIO") {
+    titleEl.textContent = "Salida como Gasto / Merma";
+    mermaWrap.classList.remove("hidden");
+    priceLabel.textContent = "Costo Unit. (CLP)";
+    priceInput.value = Number(product.precioCosto) || 0;
+    submitBtn.className = "flex-[2] py-3 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-sm font-extrabold shadow-xs";
+    submitBtn.textContent = "Registrar Salida";
+  } else {
+    titleEl.textContent = "Entrada de Stock (Reposición)";
+    restockWrap.classList.remove("hidden");
+    document.getElementById("mov-restock-as-expense").checked = true;
+    priceLabel.textContent = "Costo Compra Unit. (CLP)";
+    priceInput.value = Number(product.precioCosto) || 0;
+    submitBtn.className = "flex-[2] py-3 rounded-xl bg-sky-700 hover:bg-sky-800 text-white text-sm font-extrabold shadow-xs";
+    submitBtn.textContent = "Sumar al Inventario";
+  }
+
+  updateMovementTotalPreview();
+  openModal("modal-movimiento");
+}
+
+function setSaleChannel(channel, productOverride = null) {
+  state.saleChannel = channel;
+  const code = document.getElementById("mov-prod-codigo").value;
+  const product = productOverride || state.productsMap.get(code);
+
+  const btnB2C = document.getElementById("btn-sale-b2c");
+  const btnB2B = document.getElementById("btn-sale-b2b");
+  const b2bFields = document.getElementById("mov-b2b-fields");
+  const docRefWrap = document.getElementById("mov-docref-wrap");
+  const priceInput = document.getElementById("mov-precio-unitario");
+
+  if (channel === "B2C") {
+    btnB2C.className = "py-2 rounded-lg text-xs sm:text-sm font-extrabold bg-white text-teal-800 shadow-xs transition";
+    btnB2B.className = "py-2 rounded-lg text-xs sm:text-sm font-bold text-stone-500 hover:text-stone-800 transition";
+    b2bFields.classList.add("hidden");
+    docRefWrap.classList.remove("hidden");
+    if (product) priceInput.value = Number(product.precioVentaB2C) || 0;
+  } else {
+    btnB2B.className = "py-2 rounded-lg text-xs sm:text-sm font-extrabold bg-white text-amber-800 shadow-xs transition";
+    btnB2C.className = "py-2 rounded-lg text-xs sm:text-sm font-bold text-stone-500 hover:text-stone-800 transition";
+    b2bFields.classList.remove("hidden");
+    docRefWrap.classList.add("hidden");
+    if (product) priceInput.value = Number(product.precioVentaB2B) || Number(product.precioVentaB2C) || 0;
+  }
+  updateMovementTotalPreview();
+}
+
+function updateMovementTotalPreview() {
+  const mode = document.getElementById("mov-mode").value;
+  const qty = Math.max(1, Math.round(Number(document.getElementById("mov-cantidad").value) || 1));
+  const unitPrice = Math.max(0, Math.round(Number(document.getElementById("mov-precio-unitario").value) || 0));
+  const asExpense = document.getElementById("mov-restock-as-expense").checked;
+  const total = mode === "ENTRADA_STOCK" && !asExpense ? 0 : qty * unitPrice;
+
+  const preview = document.getElementById("mov-total-preview");
+  preview.textContent = formatCLP(total);
+  preview.className = `text-2xl font-black ${
+    mode === "VENTA" ? "text-amber-300" : mode === "GASTO_INVENTARIO" ? "text-rose-400" : "text-sky-300"
+  }`;
+}
+
+async function handleMovementSubmit(e) {
+  e.preventDefault();
+  const mode = document.getElementById("mov-mode").value;
+  const codigo = document.getElementById("mov-prod-codigo").value;
+  const qty = Math.max(1, Math.round(Number(document.getElementById("mov-cantidad").value) || 1));
+  const unitPrice = Math.max(0, Math.round(Number(document.getElementById("mov-precio-unitario").value) || 0));
+
+  let tipo = mode;
+  let montoTotal = qty * unitPrice;
+  let clienteEmpresa = "";
+  let rutCliente = "";
+  let documentoRef = document.getElementById("mov-doc-ref").value.trim();
+  let nota = document.getElementById("mov-nota").value.trim();
+
+  if (mode === "VENTA") {
+    tipo = state.saleChannel === "B2B" ? "VENTA_B2B" : "VENTA_B2C";
+    if (tipo === "VENTA_B2B") {
+      clienteEmpresa = document.getElementById("mov-cliente-empresa").value.trim();
+      rutCliente = document.getElementById("mov-rut-cliente").value.trim();
+      documentoRef = document.getElementById("mov-b2b-factura").value.trim();
+    }
+  } else if (mode === "GASTO_INVENTARIO") {
+    const motivo = document.getElementById("mov-merma-motivo").value;
+    nota = nota ? `${motivo} - ${nota}` : motivo;
+  } else if (mode === "ENTRADA_STOCK") {
+    if (!document.getElementById("mov-restock-as-expense").checked) {
+      montoTotal = 0;
+    } else if (!nota) {
+      nota = "Reposición con costo registrado";
+    }
+  }
+
+  const submitBtn = document.getElementById("btn-submit-movimiento");
+  submitBtn.disabled = true;
+
+  try {
+    await executeStockOperation({
+      codigo,
+      tipo,
+      cantidad: qty,
+      montoTotal,
+      clienteEmpresa,
+      rutCliente,
+      documentoRef,
+      nota,
+    });
+    closeModal("modal-movimiento");
+    playBeep("success");
+    vibrateFeedback(80);
+    showToast(`${MOVEMENT_META[tipo]?.label || "Operación"} registrada (${qty} u. · ${formatCLP(montoTotal)}).`);
+  } catch (err) {
+    playBeep("error");
+    showToast(err.message || "No se pudo completar la operación.", "error");
+  } finally {
+    submitBtn.disabled = false;
+  }
+}
+
+// =============================================================================
+// 13. GASTOS OPERATIVOS EXTERNOS
+// =============================================================================
+async function handleOperationalExpenseSubmit(e) {
+  e.preventDefault();
+  const categoria = document.getElementById("op-categoria").value;
+  const descripcion = document.getElementById("op-descripcion").value.trim();
+  const monto = Math.max(1, Math.round(Number(document.getElementById("op-monto").value) || 0));
+  const documentoRef = document.getElementById("op-docref").value.trim();
+  const nota = document.getElementById("op-nota").value.trim();
+
+  if (!descripcion || monto <= 0) {
+    showToast("Ingresa descripción y monto mayor a $0.", "warning");
+    return;
+  }
+
+  try {
+    await addDoc(
+      collection(db, "movimientos"),
+      buildMovementDoc({
+        now: new Date(),
+        tipo: "GASTO_OPERATIVO",
+        productoCodigo: "",
+        productoNombre: `${categoria}: ${descripcion}`,
+        cantidad: 1,
+        montoTotal: monto,
+        documentoRef,
+        nota,
+      })
+    );
+    e.target.reset();
+    closeModal("modal-gasto-operativo");
+    playBeep("success");
+    showToast(`Gasto operativo registrado (${formatCLP(monto)}).`);
+  } catch (err) {
+    handleFirestoreError("gasto-operativo", err);
+  }
+}
+
+// =============================================================================
+// 14. FINANZAS MENSUALES, CHART.JS Y TOP SELLERS
+// =============================================================================
+function renderFinances() {
+  const movs = state.monthMovements;
+
+  let b2cTotal = 0;
+  let b2bTotal = 0;
+  let gastosInvMerma = 0;
+  let gastosReposicion = 0;
+  let gastosOp = 0;
+
+  const dailyIncome = {};
+  const dailyExpense = {};
+  const sellersMap = new Map();
+
+  movs.forEach((m) => {
+    const monto = Number(m.montoTotal) || 0;
+    const qty = Number(m.cantidad) || 0;
+    const dayKey = (m.fechaDia || "").slice(8, 10) || "01";
+
+    if (m.tipo === "VENTA_B2C") {
+      b2cTotal += monto;
+      dailyIncome[dayKey] = (dailyIncome[dayKey] || 0) + monto;
+    } else if (m.tipo === "VENTA_B2B") {
+      b2bTotal += monto;
+      dailyIncome[dayKey] = (dailyIncome[dayKey] || 0) + monto;
+    } else if (m.tipo === "GASTO_INVENTARIO") {
+      gastosInvMerma += monto;
+      dailyExpense[dayKey] = (dailyExpense[dayKey] || 0) + monto;
+    } else if (m.tipo === "ENTRADA_STOCK" && monto > 0) {
+      gastosReposicion += monto;
+      dailyExpense[dayKey] = (dailyExpense[dayKey] || 0) + monto;
+    } else if (m.tipo === "GASTO_OPERATIVO") {
+      gastosOp += monto;
+      dailyExpense[dayKey] = (dailyExpense[dayKey] || 0) + monto;
+    }
+
+    if (m.tipo === "VENTA_B2C" || m.tipo === "VENTA_B2B") {
+      const key = m.productoCodigo || m.productoNombre;
+      const prev = sellersMap.get(key) || {
+        codigo: m.productoCodigo || "",
+        nombre: m.productoNombre || key,
+        unidades: 0,
+        monto: 0,
+      };
+      prev.unidades += qty;
+      prev.monto += monto;
+      sellersMap.set(key, prev);
+    }
+  });
+
+  const ingresosTotales = b2cTotal + b2bTotal;
+  const gastosInvTotal = gastosInvMerma + gastosReposicion;
+  const gastosTotales = gastosInvTotal + gastosOp;
+  const gananciaNeta = ingresosTotales - gastosTotales;
+  const margen = ingresosTotales > 0 ? Math.round((gananciaNeta / ingresosTotales) * 100) : 0;
+
+  document.getElementById("fin-ingresos-total").textContent = formatCLP(ingresosTotales);
+  document.getElementById("fin-ingresos-b2c").textContent = formatCLP(b2cTotal);
+  document.getElementById("fin-ingresos-b2b").textContent = formatCLP(b2bTotal);
+  document.getElementById("fin-gastos-total").textContent = formatCLP(gastosTotales);
+  document.getElementById("fin-gastos-inv").textContent = formatCLP(gastosInvTotal);
+  document.getElementById("fin-gastos-op").textContent = formatCLP(gastosOp);
+
+  const netoEl = document.getElementById("fin-neto-total");
+  netoEl.textContent = formatCLP(gananciaNeta);
+  netoEl.className = `text-2xl font-black mt-1 ${gananciaNeta >= 0 ? "text-teal-800" : "text-rose-600"}`;
+  document.getElementById("fin-margen-pct").textContent = `${margen}%`;
+
+  const sortBy = document.getElementById("top-sellers-sort").value;
+  const sellers = Array.from(sellersMap.values()).sort((a, b) =>
+    sortBy === "unidades" ? b.unidades - a.unidades : b.monto - a.monto
+  );
+
+  const tbody = document.getElementById("top-sellers-tbody");
+  if (sellers.length === 0) {
+    tbody.innerHTML = `<tr><td colspan="5" class="px-4 py-6 text-center text-stone-400">Sin ventas registradas en este mes.</td></tr>`;
+  } else {
+    tbody.innerHTML = sellers
+      .slice(0, 15)
+      .map((item, idx) => {
+        const prod = state.productsMap.get(item.codigo);
+        const stockText = prod
+          ? prod.stockActual <= prod.stockMinimo
+            ? `<span class="text-rose-600 font-extrabold">⚠️ ${prod.stockActual}</span>`
+            : `<span class="text-teal-800 font-bold">${prod.stockActual}</span>`
+          : `<span class="text-stone-400">—</span>`;
+
+        return `
+          <tr class="hover:bg-paper/70">
+            <td class="px-4 py-2.5 font-extrabold text-stone-400">${idx + 1}</td>
+            <td class="px-4 py-2.5">
+              <div class="font-bold text-stone-900">${escapeHtml(item.nombre)}</div>
+              <div class="text-[10px] font-mono text-stone-400">${escapeHtml(item.codigo)}</div>
+            </td>
+            <td class="px-4 py-2.5 text-right font-extrabold text-stone-800">${item.unidades}</td>
+            <td class="px-4 py-2.5 text-right font-extrabold text-teal-800">${formatCLP(item.monto)}</td>
+            <td class="px-4 py-2.5 text-right">${stockText}</td>
+          </tr>`;
+      })
+      .join("");
+  }
+
+  if (state.activeTab === "finanzas") {
+    renderFinanceChart({
+      dailyIncome,
+      dailyExpense,
+      b2cTotal,
+      b2bTotal,
+      gastosInvMerma,
+      gastosReposicion,
+      gastosOp,
+    });
+  }
+}
+
+function renderFinanceChart(metrics) {
+  if (typeof Chart === "undefined") return;
+  const canvas = document.getElementById("finance-chart");
+  if (!canvas) return;
+
+  if (state.financeChart) {
+    state.financeChart.destroy();
+    state.financeChart = null;
+  }
+
+  const ctx = canvas.getContext("2d");
+
+  if (state.chartMode === "daily") {
+    const daysSet = new Set([...Object.keys(metrics.dailyIncome), ...Object.keys(metrics.dailyExpense)]);
+    const sortedDays = Array.from(daysSet).sort();
+    const labels = sortedDays.length > 0 ? sortedDays.map((d) => `Día ${d}`) : ["Sin datos"];
+    const incData = sortedDays.length > 0 ? sortedDays.map((d) => metrics.dailyIncome[d] || 0) : [0];
+    const expData = sortedDays.length > 0 ? sortedDays.map((d) => metrics.dailyExpense[d] || 0) : [0];
+
+    state.financeChart = new Chart(ctx, {
+      type: "bar",
+      data: {
+        labels,
+        datasets: [
+          { label: "Ingresos (CLP)", data: incData, backgroundColor: "rgba(15, 118, 110, 0.85)", borderRadius: 6 },
+          { label: "Gastos (CLP)", data: expData, backgroundColor: "rgba(225, 29, 72, 0.78)", borderRadius: 6 },
+        ],
+      },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        plugins: {
+          legend: { position: "bottom", labels: { boxWidth: 12, font: { weight: "bold" } } },
+          tooltip: { callbacks: { label: (item) => `${item.dataset.label}: ${formatCLP(item.raw)}` } },
+        },
+        scales: { y: { beginAtZero: true, ticks: { callback: (val) => formatCLP(val) } } },
+      },
+    });
+  } else {
+    state.financeChart = new Chart(ctx, {
+      type: "bar",
+      data: {
+        labels: ["Ventas B2C", "Ventas B2B", "Mermas/Salidas", "Compras Stock", "Gastos Operat."],
+        datasets: [
+          {
+            label: "Monto Mensual (CLP)",
+            data: [
+              metrics.b2cTotal,
+              metrics.b2bTotal,
+              metrics.gastosInvMerma,
+              metrics.gastosReposicion,
+              metrics.gastosOp,
+            ],
+            backgroundColor: [
+              "rgba(15, 118, 110, 0.88)",
+              "rgba(217, 119, 6, 0.88)",
+              "rgba(225, 29, 72, 0.82)",
+              "rgba(2, 132, 199, 0.82)",
+              "rgba(234, 88, 12, 0.82)",
+            ],
+            borderRadius: 8,
+          },
+        ],
+      },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        plugins: {
+          legend: { display: false },
+          tooltip: { callbacks: { label: (item) => formatCLP(item.raw) } },
+        },
+        scales: { y: { beginAtZero: true, ticks: { callback: (val) => formatCLP(val) } } },
+      },
+    });
+  }
+}
+
+// =============================================================================
+// 15. CIERRE DIARIO + WHATSAPP + CSV (CON USUARIO Y CAJA)
+// =============================================================================
+function computeDailyStats(movs) {
+  let b2c = 0;
+  let b2b = 0;
+  let gastosInv = 0;
+  let gastosOp = 0;
+  let gastosReposicion = 0;
+  let reposicionUnidades = 0;
+
+  movs.forEach((m) => {
+    const monto = Number(m.montoTotal) || 0;
+    if (m.tipo === "VENTA_B2C") b2c += monto;
+    else if (m.tipo === "VENTA_B2B") b2b += monto;
+    else if (m.tipo === "GASTO_INVENTARIO") gastosInv += monto;
+    else if (m.tipo === "GASTO_OPERATIVO") gastosOp += monto;
+    else if (m.tipo === "ENTRADA_STOCK") {
+      reposicionUnidades += Number(m.cantidad) || 0;
+      if (monto > 0) gastosReposicion += monto;
+    }
+  });
+
+  const totalVendido = b2c + b2b;
+  const totalGastos = gastosInv + gastosOp + gastosReposicion;
+  return {
+    b2c,
+    b2b,
+    totalVendido,
+    gastosInv,
+    gastosOp,
+    gastosReposicion,
+    totalGastos,
+    balanceNeto: totalVendido - totalGastos,
+    reposicionUnidades,
+    count: movs.length,
+  };
+}
+
+function renderDailySummary() {
+  const movs = state.dailyMovements;
+  const stats = computeDailyStats(movs);
+
+  document.getElementById("day-kpi-sales").textContent = formatCLP(stats.totalVendido);
+  document.getElementById("day-kpi-sales-sub").textContent = `B2C ${formatCLP(stats.b2c)} · B2B ${formatCLP(stats.b2b)}`;
+  document.getElementById("day-kpi-expenses").textContent = formatCLP(stats.totalGastos);
+
+  const netEl = document.getElementById("day-kpi-net");
+  netEl.textContent = formatCLP(stats.balanceNeto);
+  netEl.className = `text-lg sm:text-xl font-black mt-0.5 ${stats.balanceNeto >= 0 ? "text-teal-800" : "text-rose-600"}`;
+  document.getElementById("day-kpi-count").textContent = stats.count;
+
+  const filterType = document.getElementById("daily-filter-type").value;
+  const filtered = filterType === "ALL" ? movs : movs.filter((m) => m.tipo === filterType);
+
+  const listEl = document.getElementById("daily-movements-list");
+  if (filtered.length === 0) {
+    listEl.innerHTML = `<p class="p-8 text-center text-sm text-stone-400">Sin movimientos registrados para este filtro y fecha.</p>`;
+    return;
+  }
+
+  listEl.innerHTML = filtered
+    .map((m) => {
+      const meta = MOVEMENT_META[m.tipo] || MOVEMENT_META.VENTA_B2C;
+      const details = [];
+      if (m.clienteEmpresa) details.push(`🏢 ${escapeHtml(m.clienteEmpresa)}`);
+      if (m.rutCliente) details.push(`RUT: ${escapeHtml(m.rutCliente)}`);
+      if (m.documentoRef) details.push(`Doc: ${escapeHtml(m.documentoRef)}`);
+      if (m.nota) details.push(`📝 ${escapeHtml(m.nota)}`);
+
+      const amountHtml =
+        m.tipo === "ENTRADA_STOCK" && (Number(m.montoTotal) || 0) === 0
+          ? `<span class="text-sky-700 font-extrabold">+${m.cantidad} u. (Sin costo)</span>`
+          : `<span class="${meta.amountClass} font-black text-sm sm:text-base">${meta.sign}${formatCLP(m.montoTotal)}</span>`;
+
+      return `
+        <div class="p-3.5 sm:px-5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 hover:bg-paper/60">
+          <div class="min-w-0 space-y-1">
+            <div class="flex flex-wrap items-center gap-1.5">
+              <span class="font-mono text-xs font-bold text-stone-500">${formatTimeFromTimestamp(m.fecha)}</span>
+              <span class="px-2 py-0.5 rounded-md text-[10px] font-extrabold border ${meta.badge}">${meta.label}</span>
+              ${m.usuarioNombre ? `<span class="px-2 py-0.5 rounded-md text-[10px] font-bold bg-amber-50 text-amber-900 border border-amber-200/70">👤 ${escapeHtml(m.usuarioNombre)}</span>` : ""}
+              <span class="px-2 py-0.5 rounded-md text-[10px] font-bold bg-sand text-stone-700">📱 ${escapeHtml(m.dispositivoUsuario || "Caja")}</span>
+            </div>
+            <p class="font-extrabold text-stone-900 text-sm">
+              ${escapeHtml(m.productoNombre)}
+              ${m.tipo !== "GASTO_OPERATIVO" ? `<span class="text-stone-500 font-semibold text-xs">(${m.cantidad} u.)</span>` : ""}
+            </p>
+            ${details.length > 0 ? `<p class="text-xs text-stone-500">${details.join(" · ")}</p>` : ""}
+          </div>
+          <div class="sm:text-right shrink-0">${amountHtml}</div>
+        </div>`;
+    })
+    .join("");
+}
+
+function buildDailyWhatsAppText() {
+  const stats = computeDailyStats(state.dailyMovements);
+  const lines = [
+    `📊 *CIERRE DIARIO - ControlPOS*`,
+    `📅 Fecha: ${state.selectedDate}`,
+    `────────────────────`,
+    `💰 *VENTAS DEL DÍA:* ${formatCLP(stats.totalVendido)}`,
+    `  • Directas (B2C): ${formatCLP(stats.b2c)}`,
+    `  • Empresas (B2B): ${formatCLP(stats.b2b)}`,
+    ``,
+    `📉 *GASTOS Y SALIDAS:* ${formatCLP(stats.totalGastos)}`,
+    `  • Mermas / Consumo: ${formatCLP(stats.gastosInv)}`,
+    `  • Compras Reposición: ${formatCLP(stats.gastosReposicion)}`,
+    `  • Gastos Operativos: ${formatCLP(stats.gastosOp)}`,
+    `────────────────────`,
+    `✅ *BALANCE NETO DEL DÍA:* ${formatCLP(stats.balanceNeto)}`,
+    `🧾 Total operaciones: ${stats.count}`,
+  ];
+
+  if (stats.reposicionUnidades > 0) {
+    lines.push(`📦 Unidades repuestas hoy: +${stats.reposicionUnidades} u.`);
+  }
+
+  const byUser = {};
+  state.dailyMovements.forEach((m) => {
+    const key = `${m.usuarioNombre || "Usuario"} (${m.dispositivoUsuario || "Caja"})`;
+    byUser[key] = (byUser[key] || 0) + 1;
+  });
+  const entries = Object.entries(byUser);
+  if (entries.length > 0) {
+    lines.push(``);
+    lines.push(`👥 *Actividad por usuario:*`);
+    entries.forEach(([label, cnt]) => lines.push(`  • ${label}: ${cnt} mov.`));
+  }
+
+  return lines.join("\n");
+}
+
+function openShareDailyModal() {
+  const summary = buildDailyWhatsAppText();
+  document.getElementById("whatsapp-summary-text").value = summary;
+  document.getElementById("btn-open-whatsapp").href = `https://wa.me/?text=${encodeURIComponent(summary)}`;
+  openModal("modal-whatsapp");
+}
+
+// =============================================================================
+// 16. EXPORTACIÓN CSV + ETIQUETAS QR + EJEMPLOS
+// =============================================================================
+function downloadCSV(filename, headers, rows) {
+  const escapeCell = (val) => `"${String(val ?? "").replace(/"/g, '""')}"`;
+  const csvLines = [headers.map(escapeCell).join(";"), ...rows.map((r) => r.map(escapeCell).join(";"))];
+  const blob = new Blob(["\uFEFF" + csvLines.join("\r\n")], { type: "text/csv;charset=utf-8;" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+  showToast(`Archivo ${filename} descargado.`);
+}
+
+function exportInventoryCSV() {
+  if (state.productsList.length === 0) return showToast("No hay productos para exportar.", "info");
+  downloadCSV(
+    `inventario_controlpos_${getLocalDateStr()}.csv`,
+    ["Codigo", "TipoCodigo", "Nombre", "Categoria", "StockActual", "StockMinimo", "PrecioCosto_CLP", "PrecioB2C_CLP", "PrecioB2B_CLP"],
+    state.productsList.map((p) => [p.codigo, p.tipoCodigo, p.nombre, p.categoria, p.stockActual, p.stockMinimo, p.precioCosto, p.precioVentaB2C, p.precioVentaB2B])
+  );
+}
+
+function exportDailyCSV() {
+  if (state.dailyMovements.length === 0) return showToast("No hay movimientos en esta fecha.", "info");
+  downloadCSV(
+    `cierre_diario_${state.selectedDate}.csv`,
+    ["Fecha", "Hora", "Tipo", "CodigoProducto", "Producto_Concepto", "Cantidad", "MontoTotal_CLP", "ClienteEmpresa", "RUT", "DocumentoRef", "Nota", "Usuario", "Dispositivo"],
+    state.dailyMovements.map((m) => [
+      m.fechaDia,
+      formatTimeFromTimestamp(m.fecha),
+      m.tipo,
+      m.productoCodigo,
+      m.productoNombre,
+      m.cantidad,
+      m.montoTotal,
+      m.clienteEmpresa,
+      m.rutCliente,
+      m.documentoRef,
+      m.nota,
+      m.usuarioNombre || "",
+      m.dispositivoUsuario,
+    ])
+  );
+}
+
+function openQrModal(product) {
+  if (typeof QRCode === "undefined") return showToast("Librería QR cargando. Reintenta.", "warning");
+  state.currentQrProduct = product;
+  document.getElementById("qr-prod-name").textContent = product.nombre;
+  document.getElementById("qr-prod-code").textContent = product.codigo;
+  document.getElementById("qr-prod-price").textContent = formatCLP(product.precioVentaB2C);
+
+  const container = document.getElementById("qr-code-container");
+  container.innerHTML = "";
+  new QRCode(container, {
+    text: product.codigo,
+    width: 200,
+    height: 200,
+    colorDark: "#113B35",
+    colorLight: "#ffffff",
+    correctLevel: QRCode.CorrectLevel.M,
+  });
+  openModal("modal-qr");
+}
+
+function buildLabelDataUrl() {
+  const product = state.currentQrProduct;
+  const qrCanvas = document.querySelector("#qr-code-container canvas");
+  const qrImg = document.querySelector("#qr-code-container img");
+  if (!product || (!qrCanvas && !qrImg)) return null;
+
+  const out = document.createElement("canvas");
+  out.width = 400;
+  out.height = 480;
+  const ctx = out.getContext("2d");
+
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(0, 0, out.width, out.height);
+  ctx.strokeStyle = "#d6cfc2";
+  ctx.lineWidth = 4;
+  ctx.strokeRect(10, 10, 380, 460);
+
+  ctx.fillStyle = "#1c1917";
+  ctx.font = "bold 22px system-ui, -apple-system, sans-serif";
+  ctx.textAlign = "center";
+  ctx.fillText((product.nombre || "").slice(0, 30), 200, 56);
+
+  ctx.drawImage(qrCanvas || qrImg, 80, 82, 240, 240);
+
+  ctx.fillStyle = "#57534e";
+  ctx.font = "bold 18px monospace";
+  ctx.fillText(product.codigo, 200, 360);
+
+  ctx.fillStyle = "#0f766e";
+  ctx.font = "900 34px system-ui, -apple-system, sans-serif";
+  ctx.fillText(formatCLP(product.precioVentaB2C), 200, 420);
+
+  ctx.fillStyle = "#a8a29e";
+  ctx.font = "12px system-ui, sans-serif";
+  ctx.fillText("ControlPOS & Inventario", 200, 452);
+
+  return out.toDataURL("image/png");
+}
+
+function downloadQrLabelPng() {
+  const dataUrl = buildLabelDataUrl();
+  if (!dataUrl || !state.currentQrProduct) return;
+  const a = document.createElement("a");
+  a.href = dataUrl;
+  a.download = `etiqueta_qr_${state.currentQrProduct.codigo}.png`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  showToast("Etiqueta QR descargada en PNG.");
+}
+
+function printQrLabel() {
+  const dataUrl = buildLabelDataUrl();
+  if (!dataUrl) return;
+  const printArea = document.getElementById("print-label-area");
+  printArea.innerHTML = `<img src="${dataUrl}" alt="Etiqueta QR" style="max-width: 280px; height: auto;" />`;
+  printArea.classList.remove("hidden");
+  window.print();
+  setTimeout(() => {
+    printArea.classList.add("hidden");
+    printArea.innerHTML = "";
+  }, 400);
+}
+
+async function seedSampleProducts() {
+  const samples = [
+    {
+      codigo: "7806500100125",
+      tipoCodigo: "BARRAS",
+      nombre: "Cuaderno Universitario 100 Hojas Cuadro",
+      categoria: "Librería",
+      stockActual: 40,
+      stockMinimo: 10,
+      precioCosto: 890,
+      precioVentaB2C: 1790,
+      precioVentaB2B: 1390,
+    },
+    {
+      codigo: "7806500200344",
+      tipoCodigo: "BARRAS",
+      nombre: "Set Lápices Pasta Azul/Negro/Rojo (3 u.)",
+      categoria: "Papelería",
+      stockActual: 28,
+      stockMinimo: 8,
+      precioCosto: 650,
+      precioVentaB2C: 1490,
+      precioVentaB2B: 1100,
+    },
+    {
+      codigo: "7801610001622",
+      tipoCodigo: "BARRAS",
+      nombre: "Coca-Cola Original Lata 350ml",
+      categoria: "Bebidas",
+      stockActual: 36,
+      stockMinimo: 12,
+      precioCosto: 620,
+      precioVentaB2C: 1200,
+      precioVentaB2B: 950,
+    },
+    {
+      codigo: "QR-LIB-001",
+      tipoCodigo: "QR",
+      nombre: "Pack Destacadores Pastel x6 (Etiqueta Local)",
+      categoria: "Librería",
+      stockActual: 14,
+      stockMinimo: 4,
+      precioCosto: 2100,
+      precioVentaB2C: 4490,
+      precioVentaB2B: 3600,
+    },
+    {
+      codigo: "QR-ART-002",
+      tipoCodigo: "QR",
+      nombre: "Agenda Semanal Tapa Dura Artesanal",
+      categoria: "Artículos",
+      stockActual: 4,
+      stockMinimo: 5,
+      precioCosto: 4500,
+      precioVentaB2C: 9990,
+      precioVentaB2B: 7990,
+    },
+  ];
+
+  try {
+    const batch = writeBatch(db);
+    samples.forEach((item) => {
+      batch.set(doc(db, "productos", item.codigo), { ...item, updatedAt: serverTimestamp() }, { merge: true });
+    });
+    await batch.commit();
+    playBeep("success");
+    showToast("5 productos de ejemplo cargados en Firestore.");
+  } catch (err) {
+    handleFirestoreError("ejemplos", err);
+  }
+}
+
+// =============================================================================
+// 17. NAVEGACIÓN, SELECTOR DE DISPOSITIVO Y EVENTOS
+// =============================================================================
+function openModal(id) {
+  document.getElementById(id)?.classList.remove("hidden");
+}
+
+function closeModal(id) {
+  document.getElementById(id)?.classList.add("hidden");
+}
+
+async function switchTab(tabName) {
+  if (state.activeTab === "escaner" && tabName !== "escaner" && state.scannerRunning) {
+    await stopScanner();
+  }
+  state.activeTab = tabName;
+
+  document.querySelectorAll(".tab-section").forEach((sec) => {
+    sec.classList.toggle("hidden", sec.id !== `tab-${tabName}`);
+  });
+
+  document.querySelectorAll(".nav-tab-btn").forEach((btn) => {
+    const active = btn.dataset.tab === tabName;
+    btn.classList.toggle("text-teal-800", active);
+    btn.classList.toggle("font-extrabold", active);
+    btn.classList.toggle("text-stone-500", !active);
+    btn.classList.toggle("font-semibold", !active);
+  });
+
+  if (tabName === "finanzas") {
+    setTimeout(() => renderFinances(), 50);
+  }
+}
+
+function syncDeviceSelectorUI() {
+  const sel = document.getElementById("device-selector");
+  const existingOpt = Array.from(sel.options).find((o) => o.value === state.deviceName);
+  if (!existingOpt && state.deviceName) {
+    const opt = document.createElement("option");
+    opt.value = state.deviceName;
+    opt.textContent = state.deviceName;
+    sel.insertBefore(opt, sel.lastElementChild);
+  }
+  sel.value = state.deviceName;
+  const loginDev = document.getElementById("login-device");
+  if (loginDev && Array.from(loginDev.options).some((o) => o.value === state.deviceName)) {
+    loginDev.value = state.deviceName;
+  }
+}
+
+function updateBeepButtonUI() {
+  document.getElementById("icon-beep-on").classList.toggle("hidden", !state.beepEnabled);
+  document.getElementById("icon-beep-off").classList.toggle("hidden", state.beepEnabled);
+}
+
+function bindEvents() {
+  // Login Gate
+  document.getElementById("form-login-gate").addEventListener("submit", handleLoginGateSubmit);
+  document.getElementById("btn-toggle-pw").addEventListener("click", () => {
+    const pw = document.getElementById("login-password");
+    const btn = document.getElementById("btn-toggle-pw");
+    const show = pw.type === "password";
+    pw.type = show ? "text" : "password";
+    btn.textContent = show ? "Ocultar" : "Ver";
+  });
+
+  // Device Selector
+  syncDeviceSelectorUI();
+  const sel = document.getElementById("device-selector");
+  sel.addEventListener("change", () => {
+    if (sel.value === "__custom__") {
+      const custom = window.prompt("Nombre de este puesto/dispositivo (ej. Caja 3, Reparto):", state.deviceName);
+      if (custom && custom.trim()) {
+        state.deviceName = custom.trim().slice(0, 30);
+        localStorage.setItem("controlpos_device", state.deviceName);
+        syncDeviceSelectorUI();
+        showToast(`Dispositivo: ${state.deviceName}`, "info");
+      } else {
+        sel.value = state.deviceName;
+      }
+    } else {
+      state.deviceName = sel.value;
+      localStorage.setItem("controlpos_device", state.deviceName);
+    }
+  });
+
+  // Bottom Nav
+  document.querySelectorAll(".nav-tab-btn").forEach((btn) => {
+    btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+  });
+
+  // Modales
+  document.querySelectorAll("[data-close-modal]").forEach((btn) => {
+    btn.addEventListener("click", () => closeModal(btn.dataset.closeModal));
+  });
+  document.querySelectorAll(".modal-backdrop").forEach((backdrop) => {
+    backdrop.addEventListener("click", (e) => {
+      if (e.target === backdrop) backdrop.classList.add("hidden");
+    });
+  });
+
+  // Beep & Auto-Cart toggles
+  updateBeepButtonUI();
+  document.getElementById("btn-toggle-beep").addEventListener("click", () => {
+    state.beepEnabled = !state.beepEnabled;
+    localStorage.setItem("controlpos_beep", String(state.beepEnabled));
+    updateBeepButtonUI();
+    if (state.beepEnabled) playBeep("success");
+    showToast(state.beepEnabled ? "Sonido de escáner activado" : "Sonido silenciado", "info");
+  });
+
+  const autoCartToggle = document.getElementById("toggle-auto-cart");
+  autoCartToggle.checked = state.autoCartMode;
+  autoCartToggle.addEventListener("change", () => {
+    state.autoCartMode = autoCartToggle.checked;
+    localStorage.setItem("controlpos_autocart", String(state.autoCartMode));
+    showToast(
+      state.autoCartMode
+        ? "Modo Carrito Continuo activado: cada escaneo suma directo al carrito."
+        : "Modo normal: cada escaneo abre la tarjeta del producto.",
+      "info"
+    );
+  });
+
+  // Escáner & Manual Input
+  document.getElementById("btn-toggle-scanner").addEventListener("click", () => {
+    if (state.scannerRunning) stopScanner();
+    else startScanner();
+  });
+  document.getElementById("btn-torch").addEventListener("click", toggleTorch);
+
+  const manualInput = document.getElementById("input-manual-code");
+  const clearManual = document.getElementById("btn-clear-manual");
+  manualInput.addEventListener("input", () => clearManual.classList.toggle("hidden", !manualInput.value));
+  clearManual.addEventListener("click", () => {
+    manualInput.value = "";
+    clearManual.classList.add("hidden");
+    manualInput.focus();
+  });
+  document.getElementById("form-manual-code").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const val = manualInput.value.trim();
+    if (!val) return;
+    processScannedCode(val);
+    manualInput.value = "";
+    clearManual.classList.add("hidden");
+  });
+
+  // Carrito Multi-Producto Events
+  document.getElementById("btn-clear-cart").addEventListener("click", () => {
+    state.cart = [];
+    renderCart();
+  });
+  document.getElementById("btn-cart-b2c").addEventListener("click", () => setCartChannel("B2C"));
+  document.getElementById("btn-cart-b2b").addEventListener("click", () => setCartChannel("B2B"));
+  document.getElementById("cart-cash-received").addEventListener("input", updateCartChangeCalc);
+  document.getElementById("btn-checkout-cart").addEventListener("click", checkoutCart);
+
+  document.getElementById("cart-items-list").addEventListener("click", (e) => {
+    const dec = e.target.closest("[data-cart-dec]");
+    const inc = e.target.closest("[data-cart-inc]");
+    const del = e.target.closest("[data-cart-del]");
+
+    if (dec) {
+      const idx = Number(dec.dataset.cartDec);
+      if (state.cart[idx].cantidad > 1) state.cart[idx].cantidad--;
+      else state.cart.splice(idx, 1);
+      renderCart();
+    } else if (inc) {
+      const idx = Number(inc.dataset.cartInc);
+      const item = state.cart[idx];
+      const maxStock = Number(state.productsMap.get(item.codigo)?.stockActual) || 9999;
+      if (item.cantidad + 1 > maxStock) {
+        showToast(`Stock máximo alcanzado (${maxStock} u.).`, "warning");
+      } else {
+        item.cantidad++;
+        renderCart();
+      }
+    } else if (del) {
+      state.cart.splice(Number(del.dataset.cartDel), 1);
+      renderCart();
+    }
+  });
+
+  document.getElementById("cart-items-list").addEventListener("input", (e) => {
+    const priceInput = e.target.closest("[data-cart-price]");
+    if (!priceInput) return;
+    const idx = Number(priceInput.dataset.cartPrice);
+    state.cart[idx].precioUnitario = Math.max(0, Math.round(Number(priceInput.value) || 0));
+    const grandTotal = state.cart.reduce((s, i) => s + i.cantidad * i.precioUnitario, 0);
+    document.getElementById("cart-total-display").textContent = formatCLP(grandTotal);
+    updateCartChangeCalc();
+  });
+
+  // Tarjeta Producto Escaneado
+  document.getElementById("btn-close-scanned-card").addEventListener("click", () => {
+    state.selectedProductCode = null;
+    document.getElementById("scanned-product-card").classList.add("hidden");
+  });
+  document.getElementById("btn-quick-add-cart").addEventListener("click", () => {
+    const prod = state.productsMap.get(state.selectedProductCode);
+    if (prod) addToCart(prod, 1);
+  });
+  document.getElementById("btn-quick-sale").addEventListener("click", () => {
+    const prod = state.productsMap.get(state.selectedProductCode);
+    if (prod) openMovementModal("VENTA", prod);
+  });
+  document.getElementById("btn-quick-expense").addEventListener("click", () => {
+    const prod = state.productsMap.get(state.selectedProductCode);
+    if (prod) openMovementModal("GASTO_INVENTARIO", prod);
+  });
+  document.getElementById("btn-quick-restock").addEventListener("click", () => {
+    const prod = state.productsMap.get(state.selectedProductCode);
+    if (prod) openMovementModal("ENTRADA_STOCK", prod);
+  });
+  document.getElementById("btn-sp-qr").addEventListener("click", () => {
+    const prod = state.productsMap.get(state.selectedProductCode);
+    if (prod) openQrModal(prod);
+  });
+  document.getElementById("btn-sp-edit").addEventListener("click", () => {
+    const prod = state.productsMap.get(state.selectedProductCode);
+    if (prod) openProductModal(prod);
+  });
+
+  // Inventario
+  document.getElementById("btn-new-product").addEventListener("click", () => openProductModal(null));
+  document.getElementById("btn-export-inv-csv").addEventListener("click", exportInventoryCSV);
+  document.getElementById("btn-seed-demo-home").addEventListener("click", seedSampleProducts);
+  document.getElementById("btn-seed-demo-inv").addEventListener("click", seedSampleProducts);
+  document.getElementById("inv-search").addEventListener("input", renderInventory);
+  document.getElementById("inv-filter-cat").addEventListener("change", renderInventory);
+  document.getElementById("inv-filter-stock").addEventListener("change", renderInventory);
+
+  document.getElementById("inventory-list").addEventListener("click", (e) => {
+    const btn = e.target.closest("button[data-action]");
+    if (!btn) return;
+    const prod = state.productsMap.get(btn.dataset.code);
+    if (!prod) return;
+
+    if (btn.dataset.action === "cart") {
+      addToCart(prod, 1);
+    } else if (btn.dataset.action === "operate") {
+      state.selectedProductCode = prod.codigo;
+      renderScannedProductCard(prod);
+      switchTab("escaner");
+    } else if (btn.dataset.action === "qr") {
+      openQrModal(prod);
+    } else if (btn.dataset.action === "edit") {
+      openProductModal(prod);
+    } else if (btn.dataset.action === "delete") {
+      deleteProduct(prod.codigo);
+    }
+  });
+
+  // Form Producto
+  document.getElementById("btn-gen-code").addEventListener("click", () => {
+    const rand = Math.random().toString(36).substring(2, 7).toUpperCase();
+    document.getElementById("prod-codigo").value = `QR-${rand}`;
+    document.getElementById("prod-tipo-codigo").value = "QR";
+  });
+  document.getElementById("form-producto").addEventListener("submit", handleProductFormSubmit);
+
+  // Form Movimiento Individual
+  document.getElementById("btn-sale-b2c").addEventListener("click", () => setSaleChannel("B2C"));
+  document.getElementById("btn-sale-b2b").addEventListener("click", () => setSaleChannel("B2B"));
+  document.getElementById("btn-qty-minus").addEventListener("click", () => {
+    const el = document.getElementById("mov-cantidad");
+    el.value = Math.max(1, (Number(el.value) || 1) - 1);
+    updateMovementTotalPreview();
+  });
+  document.getElementById("btn-qty-plus").addEventListener("click", () => {
+    const el = document.getElementById("mov-cantidad");
+    el.value = (Number(el.value) || 0) + 1;
+    updateMovementTotalPreview();
+  });
+  document.getElementById("mov-cantidad").addEventListener("input", updateMovementTotalPreview);
+  document.getElementById("mov-precio-unitario").addEventListener("input", updateMovementTotalPreview);
+  document.getElementById("mov-restock-as-expense").addEventListener("change", updateMovementTotalPreview);
+  document.getElementById("form-movimiento").addEventListener("submit", handleMovementSubmit);
+
+  // Finanzas
+  const monthInput = document.getElementById("finance-month-input");
+  monthInput.value = state.selectedMonth;
+  monthInput.addEventListener("change", () => {
+    if (!monthInput.value) return;
+    state.selectedMonth = monthInput.value;
+    subscribeMonthMovements(state.selectedMonth);
+  });
+  document.getElementById("btn-open-op-expense").addEventListener("click", () => openModal("modal-gasto-operativo"));
+  document.getElementById("form-gasto-operativo").addEventListener("submit", handleOperationalExpenseSubmit);
+  document.getElementById("top-sellers-sort").addEventListener("change", renderFinances);
+
+  document.getElementById("btn-chart-daily").addEventListener("click", () => {
+    state.chartMode = "daily";
+    document.getElementById("btn-chart-daily").className = "px-3 py-1 rounded-lg bg-white text-stone-900 shadow-xs";
+    document.getElementById("btn-chart-type").className = "px-3 py-1 rounded-lg text-stone-500 hover:text-stone-800";
+    renderFinances();
+  });
+  document.getElementById("btn-chart-type").addEventListener("click", () => {
+    state.chartMode = "type";
+    document.getElementById("btn-chart-type").className = "px-3 py-1 rounded-lg bg-white text-stone-900 shadow-xs";
+    document.getElementById("btn-chart-daily").className = "px-3 py-1 rounded-lg text-stone-500 hover:text-stone-800";
+    renderFinances();
+  });
+
+  // Cierre Diario
+  const dateInput = document.getElementById("daily-date-input");
+  dateInput.value = state.selectedDate;
+  dateInput.addEventListener("change", () => {
+    if (!dateInput.value) return;
+    state.selectedDate = dateInput.value;
+    subscribeDailyMovements(state.selectedDate);
+  });
+  document.getElementById("btn-daily-today").addEventListener("click", () => {
+    const today = getLocalDateStr();
+    dateInput.value = today;
+    state.selectedDate = today;
+    subscribeDailyMovements(today);
+  });
+  document.getElementById("daily-filter-type").addEventListener("change", renderDailySummary);
+  document.getElementById("btn-share-daily").addEventListener("click", openShareDailyModal);
+  document.getElementById("btn-export-daily-csv").addEventListener("click", exportDailyCSV);
+  document.getElementById("btn-copy-summary").addEventListener("click", async () => {
+    const text = document.getElementById("whatsapp-summary-text").value;
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast("Resumen copiado al portapapeles.");
+    } catch (_) {
+      document.getElementById("whatsapp-summary-text").select();
+      document.execCommand("copy");
+      showToast("Resumen copiado.");
+    }
+  });
+
+  // Etiquetas QR
+  document.getElementById("btn-download-qr").addEventListener("click", downloadQrLabelPng);
+  document.getElementById("btn-print-qr").addEventListener("click", printQrLabel);
+
+  // Cuenta & Equipo (Admin)
+  document.getElementById("btn-open-equipo").addEventListener("click", () => openModal("modal-equipo"));
+  document.getElementById("form-update-profile").addEventListener("submit", handleUpdateOwnProfile);
+  document.getElementById("form-create-user").addEventListener("submit", handleCreateTeamUser);
+  document.getElementById("btn-logout-main").addEventListener("click", async () => {
+    closeModal("modal-equipo");
+    await signOut(auth);
+    showToast("Sesión cerrada correctamente.", "info");
+  });
+
+  document.getElementById("team-users-list").addEventListener("change", async (e) => {
+    const roleSel = e.target.closest("select[data-user-role]");
+    if (!roleSel) return;
+    const uid = roleSel.dataset.userRole;
+    try {
+      await updateDoc(doc(db, "usuarios", uid), { rol: roleSel.value, updatedAt: serverTimestamp() });
+      showToast(`Rol actualizado a ${roleSel.value}.`);
+    } catch (err) {
+      handleFirestoreError("rol-usuario", err);
+    }
+  });
+
+  document.getElementById("team-users-list").addEventListener("click", async (e) => {
+    const toggleBtn = e.target.closest("button[data-toggle-user]");
+    if (!toggleBtn) return;
+    const uid = toggleBtn.dataset.toggleUser;
+    const nextActive = toggleBtn.dataset.nextActive === "true";
+    try {
+      await updateDoc(doc(db, "usuarios", uid), { activo: nextActive, updatedAt: serverTimestamp() });
+      showToast(nextActive ? "Usuario reactivado." : "Usuario pausado.", "info");
+    } catch (err) {
+      handleFirestoreError("estado-usuario", err);
+    }
+  });
+
+  // Red en vivo
+  window.addEventListener("online", () => {
+    setSyncStatus("live", "En vivo");
+    showToast("Conexión restablecida. Sincronizando datos...", "success");
+  });
+  window.addEventListener("offline", () => {
+    setSyncStatus("offline", "Offline");
+    showToast("Sin internet. Modo Offline activo (IndexedDB).", "warning");
+  });
+}
+
+// =============================================================================
+// 18. ARRANQUE + SERVICE WORKER PWA
+// =============================================================================
+function registerServiceWorker() {
+  if ("serviceWorker" in navigator && (location.protocol === "https:" || location.hostname === "localhost" || location.hostname === "127.0.0.1")) {
+    navigator.serviceWorker.register("./sw.js").catch(() => {});
+  }
+}
+
+bindEvents();
+registerServiceWorker();
+initAuthObserver();

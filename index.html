@@ -1,0 +1,1152 @@
+<!DOCTYPE html>
+<html lang="es-CL">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#113B35" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="ControlPOS" />
+  <title>ControlPOS & Inventario (Barras + QR)</title>
+
+  <!-- Google Fonts: Plus Jakarta Sans (Warm, crisp retail typography) -->
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+
+  <!-- PWA Manifest & Icon -->
+  <link rel="manifest" href="./manifest.json" />
+  <link rel="icon" type="image/svg+xml" href="./icon.svg" />
+  <link rel="apple-touch-icon" href="./icon.svg" />
+
+  <!-- Tailwind CSS via CDN -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = {
+      theme: {
+        extend: {
+          colors: {
+            paper: '#FAF7F2',
+            sand: '#F3EDE2',
+            pine: {
+              800: '#164E46',
+              900: '#113B35',
+              950: '#0B2723',
+            },
+            accent: {
+              500: '#0D9488',
+              600: '#0F766E',
+              700: '#115E59',
+            }
+          }
+        }
+      }
+    };
+  </script>
+
+  <!-- Custom Styles -->
+  <link rel="stylesheet" href="./styles.css" />
+
+  <!-- External Libraries via CDN -->
+  <script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js" defer></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js" defer></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js" defer></script>
+</head>
+<body class="bg-paper text-stone-900 antialiased selection:bg-teal-100 selection:text-teal-950">
+
+  <!-- ===================================================================== -->
+  <!-- 1. SPLASH SCREEN (MIENTRAS RESTAURA SESIÓN PERSISTENTE)               -->
+  <!-- ===================================================================== -->
+  <div id="splash-screen" class="fixed inset-0 z-50 bg-paper flex flex-col items-center justify-center p-6 text-center">
+    <div class="w-16 h-16 rounded-2xl shadow-lg overflow-hidden mb-4">
+      <img src="./icon.svg" alt="ControlPOS" class="w-full h-full" />
+    </div>
+    <h1 class="text-xl font-extrabold text-pine-900 tracking-tight">ControlPOS</h1>
+    <p class="text-xs font-medium text-stone-500 mt-1">Verificando tu sesión guardada...</p>
+    <div class="mt-5 w-32 h-1.5 bg-stone-200 rounded-full overflow-hidden">
+      <div class="w-1/2 h-full bg-teal-700 rounded-full animate-pulse"></div>
+    </div>
+  </div>
+
+  <!-- ===================================================================== -->
+  <!-- 2. PANTALLA DE INICIO DE SESIÓN LIMPIA (LOGIN GATE)                   -->
+  <!-- ===================================================================== -->
+  <div id="auth-screen" class="hidden min-h-screen bg-paper flex flex-col items-center justify-center p-4 sm:p-6">
+    <div class="w-full max-w-md warm-card rounded-3xl overflow-hidden animate-slide-up">
+      <!-- Top Warm Banner -->
+      <div class="bg-pine-900 text-paper px-6 py-7 text-center relative overflow-hidden">
+        <div class="absolute -top-10 -right-10 w-32 h-32 rounded-full bg-amber-400/15 blur-xl pointer-events-none"></div>
+        <div class="absolute -bottom-10 -left-10 w-32 h-32 rounded-full bg-teal-400/15 blur-xl pointer-events-none"></div>
+        <img src="./icon.svg" alt="ControlPOS" class="w-14 h-14 mx-auto rounded-2xl shadow-md mb-3 relative z-10" />
+        <h1 class="text-2xl font-extrabold tracking-tight relative z-10">ControlPOS</h1>
+        <p class="text-xs text-teal-100/80 mt-1 relative z-10">Punto de Venta, Inventario & Finanzas en Tiempo Real</p>
+      </div>
+
+      <!-- Login Form -->
+      <form id="form-login-gate" class="p-6 sm:p-7 space-y-4">
+        <div id="login-error-box" class="hidden p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-semibold"></div>
+
+        <div>
+          <label for="login-email" class="block text-xs font-bold text-stone-700 mb-1.5">Correo electrónico</label>
+          <input id="login-email" type="email" required autocomplete="username" placeholder="usuario@libreria.cl"
+            class="w-full px-3.5 py-3 rounded-xl border border-stone-300 bg-paper/50 focus:bg-white focus:border-teal-600 focus:ring-2 focus:ring-teal-100 text-sm font-medium outline-none transition" />
+        </div>
+
+        <div>
+          <label for="login-password" class="block text-xs font-bold text-stone-700 mb-1.5">Contraseña</label>
+          <div class="relative">
+            <input id="login-password" type="password" required autocomplete="current-password" minlength="6" placeholder="••••••••"
+              class="w-full pl-3.5 pr-11 py-3 rounded-xl border border-stone-300 bg-paper/50 focus:bg-white focus:border-teal-600 focus:ring-2 focus:ring-teal-100 text-sm font-medium outline-none transition" />
+            <button id="btn-toggle-pw" type="button" aria-label="Mostrar u ocultar contraseña"
+              class="absolute right-3 top-1/2 -translate-y-1/2 text-stone-400 hover:text-stone-700 text-xs font-bold px-1">
+              Ver
+            </button>
+          </div>
+        </div>
+
+        <div>
+          <label for="login-device" class="block text-xs font-bold text-stone-700 mb-1.5">¿Desde qué caja o puesto trabajas?</label>
+          <select id="login-device"
+            class="w-full px-3.5 py-3 rounded-xl border border-stone-300 bg-paper/50 focus:bg-white focus:border-teal-600 text-sm font-semibold text-stone-800 outline-none">
+            <option value="Caja 1">Caja 1 (Mostrador)</option>
+            <option value="Caja 2">Caja 2</option>
+            <option value="Bodega">Bodega / Recepción</option>
+            <option value="Móvil 1">Teléfono Móvil</option>
+            <option value="Oficina">Oficina / Admin</option>
+          </select>
+        </div>
+
+        <label class="flex items-center gap-2.5 p-3 rounded-xl bg-sand/70 border border-stone-200/80 cursor-pointer">
+          <input id="login-remember" type="checkbox" checked class="w-4 h-4 accent-teal-700 rounded" />
+          <div class="leading-tight">
+            <span class="block text-xs font-bold text-stone-800">Mantener sesión iniciada</span>
+            <span class="block text-[11px] text-stone-500">No volverá a pedir contraseña al abrir la app en este equipo</span>
+          </div>
+        </label>
+
+        <button id="btn-login-submit" type="submit"
+          class="w-full py-3.5 rounded-xl bg-teal-700 hover:bg-teal-800 active:scale-[0.99] text-white font-extrabold text-sm shadow-sm transition">
+          Ingresar al Sistema
+        </button>
+
+        <p class="text-center text-[11px] text-stone-400 pt-1">
+          Acceso privado para personal autorizado · Sincronización en la nube
+        </p>
+      </form>
+    </div>
+  </div>
+
+  <!-- ===================================================================== -->
+  <!-- 3. APLICACIÓN PRINCIPAL (VISIBLE SOLO CON SESIÓN ACTIVA)              -->
+  <!-- ===================================================================== -->
+  <div id="app-shell" class="hidden min-h-screen flex flex-col">
+
+    <!-- TOP HEADER BAR -->
+    <header class="sticky top-0 z-30 bg-pine-900 text-paper shadow-md">
+      <div class="max-w-4xl mx-auto px-3 sm:px-4 py-2.5 flex items-center justify-between gap-2">
+        <!-- Brand -->
+        <div class="flex items-center gap-2.5 min-w-0">
+          <img src="./icon.svg" alt="ControlPOS" class="w-8 h-8 rounded-lg shrink-0 shadow-sm" />
+          <div class="min-w-0 leading-tight">
+            <h1 class="text-sm sm:text-base font-extrabold tracking-tight truncate">ControlPOS</h1>
+            <p class="text-[10px] sm:text-xs text-teal-200/80 truncate">Barras + QR · Librería & Comercio</p>
+          </div>
+        </div>
+
+        <!-- Controls -->
+        <div class="flex items-center gap-1.5 sm:gap-2 shrink-0">
+          <!-- Device Selector -->
+          <select id="device-selector" aria-label="Dispositivo o Caja"
+            class="bg-pine-800 hover:bg-teal-900 text-xs font-bold text-paper border border-teal-700/60 rounded-lg px-2 py-1.5 focus:outline-none focus:ring-2 focus:ring-amber-400 cursor-pointer max-w-[100px] sm:max-w-none">
+            <option value="Caja 1">Caja 1</option>
+            <option value="Caja 2">Caja 2</option>
+            <option value="Bodega">Bodega</option>
+            <option value="Móvil 1">Móvil 1</option>
+            <option value="Oficina">Oficina</option>
+            <option value="__custom__">+ Personalizar...</option>
+          </select>
+
+          <!-- Beep Toggle -->
+          <button id="btn-toggle-beep" type="button" title="Sonido beep de caja"
+            class="p-1.5 rounded-lg bg-pine-800 hover:bg-teal-900 border border-teal-700/60 text-amber-300 transition">
+            <svg id="icon-beep-on" class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M15.536 8.464a5 5 0 010 7.072M18.364 5.636a9 9 0 010 12.728M11 5L6 9H2v6h4l5 4V5z"/>
+            </svg>
+            <svg id="icon-beep-off" class="w-4 h-4 hidden text-stone-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M5.586 15H4a1 1 0 01-1-1v-4a1 1 0 011-1h1.586l4.707-4.707C10.923 3.663 12 4.109 12 5v14c0 .891-1.077 1.337-1.707.707L5.586 15z"/>
+              <path stroke-linecap="round" stroke-linejoin="round" d="M17 14l2-2m0 0l2-2m-2 2l-2-2m2 2l2 2"/>
+            </svg>
+          </button>
+
+          <!-- User & Team Profile Chip -->
+          <button id="btn-open-equipo" type="button" title="Mi cuenta y gestión de equipo"
+            class="flex items-center gap-1.5 px-2 py-1 rounded-lg bg-pine-800 hover:bg-teal-900 border border-teal-700/60 text-xs font-bold text-paper transition">
+            <span id="header-user-avatar" class="w-5 h-5 rounded-full bg-amber-400 text-pine-950 flex items-center justify-center text-[11px] font-black shrink-0">U</span>
+            <span id="header-user-name" class="hidden sm:inline max-w-[90px] truncate">Usuario</span>
+          </button>
+
+          <!-- Live Sync Indicator -->
+          <div id="sync-badge" class="flex items-center gap-1.5 px-2 py-1 rounded-full text-[11px] font-bold bg-pine-950/70 border border-teal-700/50">
+            <span id="sync-dot" class="w-2 h-2 rounded-full bg-amber-400 animate-pulse"></span>
+            <span id="sync-text" class="hidden md:inline">Conectando</span>
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <!-- MAIN CONTENT -->
+    <main class="max-w-4xl w-full mx-auto px-3 sm:px-4 pt-4 pb-nav-safe space-y-4 flex-1">
+
+      <!-- ================================================================= -->
+      <!-- TAB 1: ESCÁNER + CARRITO RÁPIDO MULTI-PRODUCTO                    -->
+      <!-- ================================================================= -->
+      <section id="tab-escaner" class="tab-section space-y-4">
+
+        <!-- Scanner Card -->
+        <div class="warm-card rounded-3xl overflow-hidden">
+          <div class="px-4 sm:px-5 py-3.5 border-b border-stone-100 flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 class="text-base font-extrabold text-stone-900 flex items-center gap-2">
+                <span class="inline-flex items-center justify-center w-8 h-8 rounded-xl bg-teal-50 text-teal-800 border border-teal-200/70">
+                  <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.2">
+                    <path stroke-linecap="round" stroke-linejoin="round" d="M3 7V5a2 2 0 012-2h2M17 3h2a2 2 0 012 2v2M21 17v2a2 2 0 01-2 2h-2M7 21H5a2 2 0 01-2-2v-2M7 12h10"/>
+                  </svg>
+                </span>
+                Escáner Dual (Barras + QR)
+              </h2>
+              <p class="text-[11px] text-stone-500 mt-0.5 ml-10">EAN-13, EAN-8, UPC, CODE-128, CODE-39 y QR</p>
+            </div>
+
+            <div class="flex items-center gap-2">
+              <!-- Modo Carrito Continuo Switch -->
+              <label class="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-amber-50 border border-amber-200/80 cursor-pointer select-none">
+                <input id="toggle-auto-cart" type="checkbox" class="w-3.5 h-3.5 accent-amber-600 rounded" />
+                <span class="text-[11px] font-extrabold text-amber-900">Escaneo → Carrito</span>
+              </label>
+
+              <button id="btn-torch" type="button" class="hidden px-2.5 py-1.5 rounded-xl bg-amber-100 text-amber-900 text-xs font-bold hover:bg-amber-200 transition">
+                🔦 Luz
+              </button>
+            </div>
+          </div>
+
+          <div class="p-4 sm:p-5 space-y-3.5">
+            <!-- Camera Viewport -->
+            <div id="scanner-viewport-wrapper" class="hidden relative rounded-2xl overflow-hidden bg-pine-950 border border-pine-800">
+              <div id="scanner-reader" class="w-full min-h-[240px]"></div>
+              <div class="pointer-events-none absolute inset-x-6 top-1/2 -translate-y-1/2 flex flex-col items-center">
+                <div class="w-full max-w-[300px] h-0.5 bg-amber-400 shadow-[0_0_10px_#F59E0B] scan-laser rounded-full"></div>
+              </div>
+              <div class="absolute bottom-2.5 inset-x-0 text-center pointer-events-none">
+                <span class="inline-block bg-pine-950/80 backdrop-blur-sm text-paper text-[11px] font-semibold px-3 py-1 rounded-full">
+                  Apunta horizontalmente al código de barras o QR
+                </span>
+              </div>
+            </div>
+
+            <!-- Main Scanner Button -->
+            <button id="btn-toggle-scanner" type="button"
+              class="w-full py-4 px-4 rounded-2xl bg-teal-700 hover:bg-teal-800 active:scale-[0.99] text-white font-extrabold text-base shadow-sm flex items-center justify-center gap-2.5 transition">
+              <svg class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.2">
+                <path stroke-linecap="round" stroke-linejoin="round" d="M3 9a2 2 0 012-2h.93a2 2 0 001.664-.89l.812-1.22A2 2 0 0110.07 4h3.86a2 2 0 011.664.89l.812 1.22A2 2 0 0018.07 7H19a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2V9z"/>
+                <path stroke-linecap="round" stroke-linejoin="round" d="M15 13a3 3 0 11-6 0 3 3 0 016 0z"/>
+              </svg>
+              <span id="btn-scanner-label">Escanear Código (Barras / QR)</span>
+            </button>
+
+            <!-- Manual / USB or Bluetooth Barcode Gun Input -->
+            <form id="form-manual-code" class="flex gap-2">
+              <div class="relative flex-1">
+                <input id="input-manual-code" type="text" autocomplete="off" inputmode="text"
+                  placeholder="Escribir código o usar pistola lectora USB/BT..."
+                  class="w-full pl-3.5 pr-9 py-2.5 rounded-xl border border-stone-300 bg-paper/70 focus:bg-white focus:border-teal-600 focus:ring-2 focus:ring-teal-100 text-sm font-medium outline-none transition" />
+                <button id="btn-clear-manual" type="button" class="hidden absolute right-2.5 top-1/2 -translate-y-1/2 text-stone-400 hover:text-stone-700 text-sm font-bold">✕</button>
+              </div>
+              <button type="submit"
+                class="px-4 py-2.5 rounded-xl bg-pine-900 hover:bg-pine-800 text-paper text-sm font-bold shrink-0 transition">
+                Buscar
+              </button>
+            </form>
+          </div>
+        </div>
+
+        <!-- =============================================================== -->
+        <!-- CARRITO RÁPIDO MULTI-PRODUCTO                                   -->
+        <!-- =============================================================== -->
+        <div id="pos-cart-card" class="hidden warm-card rounded-3xl border-2 border-amber-400 overflow-hidden animate-slide-up">
+          <div class="bg-amber-50/90 px-4 sm:px-5 py-3.5 border-b border-amber-200/70 flex items-center justify-between gap-2">
+            <div class="flex items-center gap-2">
+              <span class="text-lg">🛒</span>
+              <div>
+                <h3 class="text-sm sm:text-base font-extrabold text-stone-900">
+                  Carrito de Venta <span id="cart-count-pill" class="ml-1 px-2 py-0.5 rounded-full bg-amber-200 text-amber-950 text-xs font-black">0</span>
+                </h3>
+                <p class="text-[11px] text-stone-500">Cobra varios productos en una sola operación</p>
+              </div>
+            </div>
+            <button id="btn-clear-cart" type="button"
+              class="px-2.5 py-1.5 rounded-lg bg-white hover:bg-rose-50 border border-stone-200 text-rose-600 text-xs font-bold transition">
+              Vaciar
+            </button>
+          </div>
+
+          <div class="p-4 sm:p-5 space-y-4">
+            <!-- B2C / B2B Channel Toggle -->
+            <div class="grid grid-cols-2 gap-1.5 p-1 bg-sand rounded-xl">
+              <button id="btn-cart-b2c" type="button"
+                class="py-2 rounded-lg text-xs sm:text-sm font-extrabold bg-white text-teal-800 shadow-xs transition">
+                Venta Directa (B2C)
+              </button>
+              <button id="btn-cart-b2b" type="button"
+                class="py-2 rounded-lg text-xs sm:text-sm font-bold text-stone-500 hover:text-stone-800 transition">
+                Empresa / Mayorista (B2B)
+              </button>
+            </div>
+
+            <!-- Cart Items List -->
+            <div id="cart-items-list" class="divide-y divide-stone-100"></div>
+
+            <!-- B2B Company Fields -->
+            <div id="cart-b2b-fields" class="hidden space-y-2 p-3 rounded-xl bg-indigo-50/60 border border-indigo-200/80">
+              <p class="text-[11px] font-extrabold uppercase text-indigo-800">Datos Empresa (Opcionales)</p>
+              <input id="cart-cliente-empresa" type="text" maxlength="120" placeholder="Razón Social / Empresa"
+                class="w-full px-3 py-2 rounded-lg border border-indigo-200 bg-white text-sm outline-none" />
+              <div class="grid grid-cols-2 gap-2">
+                <input id="cart-rut-cliente" type="text" maxlength="20" placeholder="RUT (ej. 76.123.456-7)"
+                  class="w-full px-3 py-2 rounded-lg border border-indigo-200 bg-white text-sm outline-none" />
+                <input id="cart-b2b-factura" type="text" maxlength="40" placeholder="N° Factura"
+                  class="w-full px-3 py-2 rounded-lg border border-indigo-200 bg-white text-sm outline-none" />
+              </div>
+            </div>
+
+            <!-- Doc Ref & Note -->
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <input id="cart-doc-ref" type="text" maxlength="40" placeholder="N° Boleta / Ref (opcional)"
+                class="w-full px-3 py-2 rounded-xl border border-stone-300 bg-paper/40 text-xs sm:text-sm outline-none" />
+              <input id="cart-nota" type="text" maxlength="200" placeholder="Nota de venta (opcional)"
+                class="w-full px-3 py-2 rounded-xl border border-stone-300 bg-paper/40 text-xs sm:text-sm outline-none" />
+            </div>
+
+            <!-- Quick Change Calculator (Calculadora de Vuelto) -->
+            <div class="grid grid-cols-2 gap-2.5 p-3 rounded-2xl bg-sand/70 border border-stone-200/80 items-center">
+              <div>
+                <label for="cart-cash-received" class="block text-[11px] font-bold text-stone-600 mb-1">Efectivo recibido (opc.)</label>
+                <input id="cart-cash-received" type="number" min="0" step="100" placeholder="Ej. 10000"
+                  class="w-full px-3 py-2 rounded-xl border border-stone-300 bg-white font-extrabold text-sm outline-none focus:border-teal-600" />
+              </div>
+              <div class="text-right">
+                <p class="text-[11px] font-bold text-stone-500">Vuelto a entregar</p>
+                <p id="cart-change-output" class="text-xl font-black text-teal-800">$0</p>
+              </div>
+            </div>
+
+            <!-- Total + Checkout Button -->
+            <div class="p-4 rounded-2xl bg-pine-900 text-paper flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <p class="text-xs text-teal-200/80 font-semibold">Total a Cobrar</p>
+                <p id="cart-total-display" class="text-2xl sm:text-3xl font-black text-amber-300">$0</p>
+              </div>
+              <button id="btn-checkout-cart" type="button"
+                class="w-full sm:w-auto px-6 py-3.5 rounded-xl bg-amber-400 hover:bg-amber-300 active:scale-[0.99] text-pine-950 font-black text-sm sm:text-base shadow-sm transition">
+                ✅ Cobrar Carrito
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Scanned Existing Product Quick Card -->
+        <div id="scanned-product-card" class="hidden warm-card rounded-3xl border-2 border-teal-600 overflow-hidden animate-slide-up">
+          <div class="bg-teal-50/70 px-4 sm:px-5 py-3.5 border-b border-teal-100 flex items-start justify-between gap-2">
+            <div class="min-w-0">
+              <div class="flex flex-wrap items-center gap-1.5 mb-1">
+                <span id="sp-type-badge" class="px-2 py-0.5 rounded-md text-[10px] font-extrabold uppercase bg-pine-900 text-paper">BARRAS</span>
+                <span id="sp-category" class="px-2 py-0.5 rounded-md text-[10px] font-bold bg-teal-100 text-teal-900">Librería</span>
+                <span id="sp-code" class="text-xs font-mono text-stone-500 truncate">7800000000000</span>
+              </div>
+              <h3 id="sp-name" class="text-lg font-extrabold text-stone-900 leading-snug">Producto</h3>
+            </div>
+            <button id="btn-close-scanned-card" type="button" class="p-1.5 rounded-lg text-stone-400 hover:text-stone-800 hover:bg-white">✕</button>
+          </div>
+
+          <div class="p-4 sm:p-5 space-y-4">
+            <!-- Stock & Price KPIs -->
+            <div class="grid grid-cols-3 gap-2.5 text-center">
+              <div id="sp-stock-box" class="rounded-2xl p-3 bg-paper border border-stone-200">
+                <p class="text-[11px] font-semibold text-stone-500">Stock Actual</p>
+                <p id="sp-stock" class="text-xl font-black text-stone-900">0</p>
+                <p id="sp-stock-min" class="text-[10px] text-stone-400">Mín: 0</p>
+              </div>
+              <div class="rounded-2xl p-3 bg-teal-50/70 border border-teal-200/80">
+                <p class="text-[11px] font-semibold text-teal-800">Precio B2C</p>
+                <p id="sp-price-b2c" class="text-lg font-extrabold text-teal-950">$0</p>
+                <p class="text-[10px] text-teal-700">Venta directa</p>
+              </div>
+              <div class="rounded-2xl p-3 bg-amber-50/70 border border-amber-200/80">
+                <p class="text-[11px] font-semibold text-amber-800">Precio B2B</p>
+                <p id="sp-price-b2b" class="text-lg font-extrabold text-amber-950">$0</p>
+                <p class="text-[10px] text-amber-700">Mayorista</p>
+              </div>
+            </div>
+
+            <!-- 4 Quick Action Buttons (Cart + Fast Sale + Expense + Restock) -->
+            <div class="grid grid-cols-2 gap-2.5">
+              <button id="btn-quick-add-cart" type="button"
+                class="py-3 px-3 rounded-xl bg-amber-400 hover:bg-amber-300 active:scale-[0.99] text-pine-950 font-extrabold text-sm shadow-xs flex items-center justify-center gap-1.5 transition">
+                <span>🛒</span> Al Carrito
+              </button>
+              <button id="btn-quick-sale" type="button"
+                class="py-3 px-3 rounded-xl bg-teal-700 hover:bg-teal-800 active:scale-[0.99] text-white font-bold text-sm shadow-xs flex items-center justify-center gap-1.5 transition">
+                <span>💰</span> Venta Rápida
+              </button>
+              <button id="btn-quick-expense" type="button"
+                class="py-2.5 px-3 rounded-xl bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 font-bold text-xs sm:text-sm flex items-center justify-center gap-1.5 transition">
+                <span>📉</span> Salida / Merma
+              </button>
+              <button id="btn-quick-restock" type="button"
+                class="py-2.5 px-3 rounded-xl bg-sky-50 hover:bg-sky-100 border border-sky-200 text-sky-800 font-bold text-xs sm:text-sm flex items-center justify-center gap-1.5 transition">
+                <span>📦</span> Entrada Stock
+              </button>
+            </div>
+
+            <div class="flex items-center justify-between pt-2 border-t border-stone-100 text-xs">
+              <span class="text-stone-500">Costo unitario: <strong id="sp-cost" class="text-stone-800">$0</strong></span>
+              <div class="flex gap-3">
+                <button id="btn-sp-qr" type="button" class="font-bold text-stone-600 hover:text-stone-900 underline">Etiqueta QR</button>
+                <button id="btn-sp-edit" type="button" class="font-bold text-teal-800 hover:text-teal-950 underline">Editar</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Recent Activity Today -->
+        <div class="warm-card rounded-3xl p-4 sm:p-5 space-y-3">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <h3 class="text-sm font-extrabold text-stone-800">Últimos Movimientos de Hoy</h3>
+            <button id="btn-seed-demo-home" type="button"
+              class="text-xs font-bold text-amber-800 hover:text-amber-950 bg-amber-50 hover:bg-amber-100 border border-amber-200/80 px-2.5 py-1 rounded-lg transition">
+              ✨ Cargar productos de ejemplo
+            </button>
+          </div>
+          <div id="recent-movements-list" class="divide-y divide-stone-100 text-sm">
+            <p class="py-4 text-center text-xs text-stone-400">Aún no hay movimientos registrados hoy.</p>
+          </div>
+        </div>
+
+      </section>
+
+      <!-- ================================================================= -->
+      <!-- TAB 2: INVENTARIO COMPLETO                                        -->
+      <!-- ================================================================= -->
+      <section id="tab-inventario" class="tab-section hidden space-y-4">
+
+        <!-- Inventory KPIs -->
+        <div class="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+          <div class="warm-card rounded-2xl p-3.5">
+            <p class="text-[11px] font-bold text-stone-500">Total Productos</p>
+            <p id="inv-kpi-total" class="text-xl font-black text-stone-900 mt-0.5">0</p>
+          </div>
+          <div class="warm-card rounded-2xl p-3.5 border-amber-200">
+            <p class="text-[11px] font-bold text-amber-700">Stock Bajo</p>
+            <p id="inv-kpi-low" class="text-xl font-black text-amber-600 mt-0.5">0</p>
+          </div>
+          <div class="warm-card rounded-2xl p-3.5 border-rose-200">
+            <p class="text-[11px] font-bold text-rose-700">Agotados</p>
+            <p id="inv-kpi-out" class="text-xl font-black text-rose-600 mt-0.5">0</p>
+          </div>
+          <div class="warm-card rounded-2xl p-3.5 border-teal-200">
+            <p class="text-[11px] font-bold text-teal-800">Valor Stock (Costo)</p>
+            <p id="inv-kpi-value" class="text-lg font-black text-teal-900 mt-0.5 truncate">$0</p>
+          </div>
+        </div>
+
+        <!-- Filters & Actions -->
+        <div class="warm-card rounded-3xl p-4 sm:p-5 space-y-3">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <h2 class="text-base font-extrabold text-stone-900">Catálogo e Inventario</h2>
+            <div class="flex flex-wrap items-center gap-2">
+              <button id="btn-new-product" type="button"
+                class="px-3.5 py-2 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-xs sm:text-sm font-bold shadow-xs transition">
+                + Nuevo Producto
+              </button>
+              <button id="btn-export-inv-csv" type="button"
+                class="px-3 py-2 rounded-xl bg-sand hover:bg-stone-200 text-stone-800 text-xs sm:text-sm font-bold transition">
+                📥 CSV
+              </button>
+              <button id="btn-seed-demo-inv" type="button"
+                class="px-3 py-2 rounded-xl bg-amber-50 hover:bg-amber-100 border border-amber-200/80 text-amber-900 text-xs sm:text-sm font-bold transition">
+                ✨ Ejemplos
+              </button>
+            </div>
+          </div>
+
+          <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
+            <input id="inv-search" type="search" placeholder="Buscar por nombre o código..."
+              class="px-3.5 py-2.5 rounded-xl border border-stone-300 bg-paper/60 focus:bg-white focus:border-teal-600 text-sm outline-none" />
+            <select id="inv-filter-cat"
+              class="px-3 py-2.5 rounded-xl border border-stone-300 bg-paper/60 focus:bg-white text-sm font-semibold text-stone-800 outline-none">
+              <option value="ALL">Todas las categorías</option>
+              <option value="Librería">Librería</option>
+              <option value="Papelería">Papelería</option>
+              <option value="Bebidas">Bebidas</option>
+              <option value="Comida">Comida</option>
+              <option value="Abarrotes">Abarrotes</option>
+              <option value="Artículos">Artículos</option>
+              <option value="Otros">Otros</option>
+            </select>
+            <select id="inv-filter-stock"
+              class="px-3 py-2.5 rounded-xl border border-stone-300 bg-paper/60 focus:bg-white text-sm font-semibold text-stone-800 outline-none">
+              <option value="ALL">Todo estado de stock</option>
+              <option value="OK">Disponible</option>
+              <option value="LOW">Bajo stock (Alerta)</option>
+              <option value="OUT">Agotado (0)</option>
+            </select>
+          </div>
+        </div>
+
+        <!-- Product List -->
+        <div id="inventory-list" class="space-y-2.5">
+          <div class="warm-card rounded-2xl p-8 text-center text-stone-400 text-sm">
+            Cargando inventario en tiempo real...
+          </div>
+        </div>
+
+      </section>
+
+      <!-- ================================================================= -->
+      <!-- TAB 3: FINANZAS / MES                                             -->
+      <!-- ================================================================= -->
+      <section id="tab-finanzas" class="tab-section hidden space-y-4">
+
+        <!-- Month Selector & Expense CTA -->
+        <div class="warm-card rounded-3xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div class="flex items-center gap-2.5">
+            <label for="finance-month-input" class="text-sm font-extrabold text-stone-700 shrink-0">Período:</label>
+            <input id="finance-month-input" type="month"
+              class="px-3.5 py-2 rounded-xl border border-stone-300 bg-paper font-bold text-sm text-stone-900 focus:border-teal-600 outline-none" />
+          </div>
+          <button id="btn-open-op-expense" type="button"
+            class="px-4 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-sm font-bold shadow-xs transition flex items-center justify-center gap-2">
+            <span>🧾</span> Registrar Gasto Operativo
+          </button>
+        </div>
+
+        <!-- Financial KPIs -->
+        <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div class="warm-card rounded-2xl p-4 border-teal-200/90">
+            <p class="text-xs font-extrabold uppercase tracking-wider text-teal-800">Ingresos Totales</p>
+            <p id="fin-ingresos-total" class="text-2xl font-black text-teal-950 mt-1">$0</p>
+            <div class="mt-2.5 pt-2 border-t border-stone-100 flex justify-between text-xs text-stone-600">
+              <span>B2C: <strong id="fin-ingresos-b2c" class="text-stone-900">$0</strong></span>
+              <span>B2B: <strong id="fin-ingresos-b2b" class="text-amber-700">$0</strong></span>
+            </div>
+          </div>
+
+          <div class="warm-card rounded-2xl p-4 border-rose-200/90">
+            <p class="text-xs font-extrabold uppercase tracking-wider text-rose-700">Gastos Totales</p>
+            <p id="fin-gastos-total" class="text-2xl font-black text-rose-900 mt-1">$0</p>
+            <div class="mt-2.5 pt-2 border-t border-stone-100 space-y-0.5 text-[11px] text-stone-600">
+              <div class="flex justify-between">
+                <span>Mermas + Compras:</span>
+                <strong id="fin-gastos-inv" class="text-stone-800">$0</strong>
+              </div>
+              <div class="flex justify-between">
+                <span>Gastos Operativos:</span>
+                <strong id="fin-gastos-op" class="text-rose-700">$0</strong>
+              </div>
+            </div>
+          </div>
+
+          <div id="fin-neto-card" class="warm-card rounded-2xl p-4">
+            <p class="text-xs font-extrabold uppercase tracking-wider text-stone-600">Ganancia Neta Real</p>
+            <p id="fin-neto-total" class="text-2xl font-black text-stone-900 mt-1">$0</p>
+            <div class="mt-2.5 pt-2 border-t border-stone-100 flex justify-between text-xs text-stone-500">
+              <span>Margen neto:</span>
+              <strong id="fin-margen-pct" class="text-stone-900">0%</strong>
+            </div>
+          </div>
+        </div>
+
+        <!-- Comparative Chart -->
+        <div class="warm-card rounded-3xl p-4 sm:p-5 space-y-3">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <h3 class="text-sm font-extrabold text-stone-900">Ingresos vs. Gastos del Mes</h3>
+            <div class="inline-flex rounded-xl bg-sand p-0.5 text-xs font-bold">
+              <button id="btn-chart-daily" type="button" class="px-3 py-1 rounded-lg bg-white text-stone-900 shadow-xs">Por Día</button>
+              <button id="btn-chart-type" type="button" class="px-3 py-1 rounded-lg text-stone-500 hover:text-stone-800">Desglose</button>
+            </div>
+          </div>
+          <div class="relative h-64 w-full">
+            <canvas id="finance-chart"></canvas>
+          </div>
+        </div>
+
+        <!-- Top Sellers -->
+        <div class="warm-card rounded-3xl overflow-hidden">
+          <div class="p-4 sm:p-5 border-b border-stone-100 flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 class="text-sm font-extrabold text-stone-900">🏆 Productos Más Vendidos del Mes</h3>
+              <p class="text-xs text-stone-500">Rotación en vivo para priorizar tus pedidos</p>
+            </div>
+            <select id="top-sellers-sort" class="text-xs font-bold bg-sand border border-stone-200 rounded-xl px-2.5 py-1.5 outline-none">
+              <option value="monto">Ordenar por Monto ($)</option>
+              <option value="unidades">Ordenar por Unidades</option>
+            </select>
+          </div>
+          <div class="overflow-x-auto">
+            <table class="w-full text-left text-xs sm:text-sm">
+              <thead class="bg-paper text-stone-500 uppercase text-[11px] font-bold">
+                <tr>
+                  <th class="px-4 py-2.5">#</th>
+                  <th class="px-4 py-2.5">Producto</th>
+                  <th class="px-4 py-2.5 text-right">Unidades</th>
+                  <th class="px-4 py-2.5 text-right">Recaudado</th>
+                  <th class="px-4 py-2.5 text-right">Stock</th>
+                </tr>
+              </thead>
+              <tbody id="top-sellers-tbody" class="divide-y divide-stone-100">
+                <tr>
+                  <td colspan="5" class="px-4 py-6 text-center text-stone-400">Sin ventas registradas en este mes.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+      </section>
+
+      <!-- ================================================================= -->
+      <!-- TAB 4: CIERRE DIARIO                                              -->
+      <!-- ================================================================= -->
+      <section id="tab-cierre" class="tab-section hidden space-y-4">
+
+        <!-- Date & Share Controls -->
+        <div class="warm-card rounded-3xl p-4 sm:p-5 flex flex-wrap items-center justify-between gap-2.5">
+          <div class="flex items-center gap-2">
+            <label for="daily-date-input" class="text-sm font-extrabold text-stone-700">Fecha:</label>
+            <input id="daily-date-input" type="date"
+              class="px-3 py-2 rounded-xl border border-stone-300 bg-paper font-bold text-sm text-stone-900 focus:border-teal-600 outline-none" />
+            <button id="btn-daily-today" type="button"
+              class="px-2.5 py-2 rounded-xl bg-sand hover:bg-stone-200 text-xs font-bold text-stone-800">Hoy</button>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <button id="btn-share-daily" type="button"
+              class="px-3.5 py-2 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-xs sm:text-sm font-bold shadow-xs flex items-center gap-1.5 transition">
+              <span>📲</span> Compartir Cierre
+            </button>
+            <button id="btn-export-daily-csv" type="button"
+              class="px-3 py-2 rounded-xl bg-pine-900 hover:bg-pine-800 text-paper text-xs sm:text-sm font-bold transition">
+              📥 CSV
+            </button>
+          </div>
+        </div>
+
+        <!-- Daily KPIs -->
+        <div class="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+          <div class="warm-card rounded-2xl p-3.5 border-teal-200">
+            <p class="text-[11px] font-bold text-teal-800">Vendido Hoy</p>
+            <p id="day-kpi-sales" class="text-lg sm:text-xl font-black text-teal-950 mt-0.5">$0</p>
+            <p id="day-kpi-sales-sub" class="text-[10px] text-stone-500 mt-0.5 truncate">B2C $0 · B2B $0</p>
+          </div>
+          <div class="warm-card rounded-2xl p-3.5 border-rose-200">
+            <p class="text-[11px] font-bold text-rose-700">Gastos / Salidas</p>
+            <p id="day-kpi-expenses" class="text-lg sm:text-xl font-black text-rose-900 mt-0.5">$0</p>
+            <p class="text-[10px] text-stone-500 mt-0.5">Egresos del día</p>
+          </div>
+          <div class="warm-card rounded-2xl p-3.5">
+            <p class="text-[11px] font-bold text-stone-600">Balance Neto</p>
+            <p id="day-kpi-net" class="text-lg sm:text-xl font-black text-stone-900 mt-0.5">$0</p>
+            <p class="text-[10px] text-stone-500 mt-0.5">Saldo caja día</p>
+          </div>
+          <div class="warm-card rounded-2xl p-3.5">
+            <p class="text-[11px] font-bold text-stone-600">Operaciones</p>
+            <p id="day-kpi-count" class="text-lg sm:text-xl font-black text-stone-900 mt-0.5">0</p>
+            <p class="text-[10px] text-stone-500 mt-0.5">Movimientos auditados</p>
+          </div>
+        </div>
+
+        <!-- Audited Chronological History -->
+        <div class="warm-card rounded-3xl overflow-hidden">
+          <div class="p-4 sm:p-5 border-b border-stone-100 flex flex-wrap items-center justify-between gap-2">
+            <h3 class="text-sm font-extrabold text-stone-900">📋 Historial Cronológico Auditado</h3>
+            <select id="daily-filter-type" class="text-xs font-bold bg-sand border border-stone-200 rounded-xl px-2.5 py-1.5 outline-none">
+              <option value="ALL">Todos los tipos</option>
+              <option value="VENTA_B2C">Venta B2C</option>
+              <option value="VENTA_B2B">Venta B2B</option>
+              <option value="GASTO_INVENTARIO">Salida Gasto / Merma</option>
+              <option value="GASTO_OPERATIVO">Gasto Operativo</option>
+              <option value="ENTRADA_STOCK">Reposición Stock</option>
+            </select>
+          </div>
+          <div id="daily-movements-list" class="divide-y divide-stone-100">
+            <p class="p-8 text-center text-sm text-stone-400">Sin movimientos registrados para esta fecha.</p>
+          </div>
+        </div>
+
+      </section>
+
+    </main>
+
+    <!-- FIXED BOTTOM NAVIGATION (MOBILE-FIRST, 4 TABS) -->
+    <nav aria-label="Navegación principal"
+      class="fixed bottom-0 inset-x-0 z-30 bg-white/95 backdrop-blur-md border-t border-stone-200 shadow-[0_-4px_14px_rgba(41,37,36,0.06)] bottom-nav-safe">
+      <div class="max-w-4xl mx-auto grid grid-cols-4">
+        <button type="button" data-tab="escaner"
+          class="nav-tab-btn relative py-2.5 flex flex-col items-center justify-center gap-0.5 text-teal-800 font-extrabold">
+          <div class="relative">
+            <svg class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.1">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M3 7V5a2 2 0 012-2h2M17 3h2a2 2 0 012 2v2M21 17v2a2 2 0 01-2 2h-2M7 21H5a2 2 0 01-2-2v-2M7 12h10"/>
+            </svg>
+            <span id="nav-cart-badge" class="hidden absolute -top-1.5 -right-2.5 min-w-[16px] h-4 px-1 rounded-full bg-amber-400 text-pine-950 text-[10px] font-black flex items-center justify-center">0</span>
+          </div>
+          <span class="text-[11px]">Escáner</span>
+        </button>
+
+        <button type="button" data-tab="inventario"
+          class="nav-tab-btn py-2.5 flex flex-col items-center justify-center gap-0.5 text-stone-500 font-semibold hover:text-stone-800">
+          <svg class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M20 7l-8-4-8 4m16 0l-8 4m8-4v10l-8 4m0-10L4 7m8 4v10M4 7v10l8 4"/>
+          </svg>
+          <span class="text-[11px]">Inventario</span>
+        </button>
+
+        <button type="button" data-tab="finanzas"
+          class="nav-tab-btn py-2.5 flex flex-col items-center justify-center gap-0.5 text-stone-500 font-semibold hover:text-stone-800">
+          <svg class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M11 3.055A9.001 9.001 0 1020.945 13H11V3.055z"/>
+            <path stroke-linecap="round" stroke-linejoin="round" d="M20.488 9H15V3.512A9.025 9.025 0 0120.488 9z"/>
+          </svg>
+          <span class="text-[11px]">Finanzas</span>
+        </button>
+
+        <button type="button" data-tab="cierre"
+          class="nav-tab-btn py-2.5 flex flex-col items-center justify-center gap-0.5 text-stone-500 font-semibold hover:text-stone-800">
+          <svg class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2m-6 9l2 2 4-4"/>
+          </svg>
+          <span class="text-[11px]">Cierre Día</span>
+        </button>
+      </div>
+    </nav>
+
+  </div>
+
+  <!-- ===================================================================== -->
+  <!-- MODAL 1: CREAR / EDITAR PRODUCTO                                      -->
+  <!-- ===================================================================== -->
+  <div id="modal-producto" class="modal-backdrop hidden fixed inset-0 z-50 bg-stone-950/60 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4">
+    <div class="bg-white w-full sm:max-w-lg rounded-t-3xl sm:rounded-3xl shadow-2xl max-h-[92vh] overflow-y-auto animate-slide-up">
+      <div class="sticky top-0 bg-white px-5 py-4 border-b border-stone-100 flex items-center justify-between z-10">
+        <div>
+          <h3 id="modal-prod-title" class="text-base font-extrabold text-stone-900">Nuevo Producto</h3>
+          <p id="modal-prod-subtitle" class="text-xs text-stone-500">Completa los datos para guardar en inventario</p>
+        </div>
+        <button type="button" data-close-modal="modal-producto" class="p-1.5 rounded-lg text-stone-400 hover:bg-stone-100 font-bold">✕</button>
+      </div>
+
+      <form id="form-producto" class="p-5 space-y-4">
+        <input id="prod-is-edit" type="hidden" value="false" />
+
+        <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div class="sm:col-span-2">
+            <label for="prod-codigo" class="block text-xs font-bold text-stone-700 mb-1">Código (Barras o QR) *</label>
+            <div class="flex gap-1.5">
+              <input id="prod-codigo" type="text" required maxlength="100" placeholder="Ej. 7801610001622 o QR-001"
+                class="flex-1 px-3 py-2.5 rounded-xl border border-stone-300 font-mono text-sm focus:border-teal-600 outline-none" />
+              <button id="btn-gen-code" type="button" title="Auto-generar código QR interno"
+                class="px-2.5 py-2 rounded-xl bg-sand hover:bg-stone-200 text-stone-800 text-xs font-bold shrink-0">
+                ⚡ Auto QR
+              </button>
+            </div>
+          </div>
+          <div>
+            <label for="prod-tipo-codigo" class="block text-xs font-bold text-stone-700 mb-1">Tipo *</label>
+            <select id="prod-tipo-codigo" class="w-full px-3 py-2.5 rounded-xl border border-stone-300 text-sm font-semibold bg-white outline-none">
+              <option value="BARRAS">BARRAS</option>
+              <option value="QR">QR</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div class="sm:col-span-2">
+            <label for="prod-nombre" class="block text-xs font-bold text-stone-700 mb-1">Nombre del Producto *</label>
+            <input id="prod-nombre" type="text" required maxlength="150" placeholder="Ej. Cuaderno Universitario 100 hojas"
+              class="w-full px-3 py-2.5 rounded-xl border border-stone-300 text-sm focus:border-teal-600 outline-none" />
+          </div>
+          <div>
+            <label for="prod-categoria" class="block text-xs font-bold text-stone-700 mb-1">Categoría *</label>
+            <select id="prod-categoria" class="w-full px-3 py-2.5 rounded-xl border border-stone-300 text-sm font-semibold bg-white outline-none">
+              <option value="Librería">Librería</option>
+              <option value="Papelería">Papelería</option>
+              <option value="Bebidas">Bebidas</option>
+              <option value="Comida">Comida</option>
+              <option value="Abarrotes">Abarrotes</option>
+              <option value="Artículos">Artículos</option>
+              <option value="Otros">Otros</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="grid grid-cols-2 gap-3">
+          <div>
+            <label for="prod-stock" class="block text-xs font-bold text-stone-700 mb-1">Stock Actual *</label>
+            <input id="prod-stock" type="number" min="0" step="1" required value="0"
+              class="w-full px-3 py-2.5 rounded-xl border border-stone-300 text-sm font-bold focus:border-teal-600 outline-none" />
+          </div>
+          <div>
+            <label for="prod-stock-min" class="block text-xs font-bold text-stone-700 mb-1">Stock Mínimo (Alerta)</label>
+            <input id="prod-stock-min" type="number" min="0" step="1" required value="5"
+              class="w-full px-3 py-2.5 rounded-xl border border-stone-300 text-sm font-bold focus:border-teal-600 outline-none" />
+          </div>
+        </div>
+
+        <div class="grid grid-cols-3 gap-2.5">
+          <div>
+            <label for="prod-costo" class="block text-xs font-bold text-stone-700 mb-1">Costo (CLP)</label>
+            <input id="prod-costo" type="number" min="0" step="1" required value="0"
+              class="w-full px-3 py-2.5 rounded-xl border border-stone-300 text-sm font-bold focus:border-teal-600 outline-none" />
+          </div>
+          <div>
+            <label for="prod-b2c" class="block text-xs font-bold text-teal-800 mb-1">Venta B2C *</label>
+            <input id="prod-b2c" type="number" min="0" step="1" required value="0"
+              class="w-full px-3 py-2.5 rounded-xl border border-teal-300 bg-teal-50/40 text-sm font-bold focus:border-teal-600 outline-none" />
+          </div>
+          <div>
+            <label for="prod-b2b" class="block text-xs font-bold text-amber-800 mb-1">Venta B2B</label>
+            <input id="prod-b2b" type="number" min="0" step="1" required value="0"
+              class="w-full px-3 py-2.5 rounded-xl border border-amber-300 bg-amber-50/40 text-sm font-bold focus:border-amber-600 outline-none" />
+          </div>
+        </div>
+
+        <div class="flex gap-2 pt-2">
+          <button type="button" data-close-modal="modal-producto"
+            class="flex-1 py-3 rounded-xl bg-sand hover:bg-stone-200 text-stone-700 text-sm font-bold">Cancelar</button>
+          <button type="submit"
+            class="flex-[2] py-3 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-sm font-extrabold shadow-xs">
+            Guardar Producto
+          </button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- ===================================================================== -->
+  <!-- MODAL 2: MOVIMIENTO RÁPIDO (1 PRODUCTO)                               -->
+  <!-- ===================================================================== -->
+  <div id="modal-movimiento" class="modal-backdrop hidden fixed inset-0 z-50 bg-stone-950/60 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4">
+    <div class="bg-white w-full sm:max-w-md rounded-t-3xl sm:rounded-3xl shadow-2xl max-h-[92vh] overflow-y-auto animate-slide-up">
+      <div class="sticky top-0 bg-white px-5 py-4 border-b border-stone-100 flex items-center justify-between z-10">
+        <div class="min-w-0">
+          <h3 id="mov-modal-title" class="text-base font-extrabold text-stone-900">Registrar Venta</h3>
+          <p id="mov-modal-product" class="text-xs text-stone-500 truncate">Producto · Stock: 0</p>
+        </div>
+        <button type="button" data-close-modal="modal-movimiento" class="p-1.5 rounded-lg text-stone-400 hover:bg-stone-100 font-bold">✕</button>
+      </div>
+
+      <form id="form-movimiento" class="p-5 space-y-4">
+        <input id="mov-mode" type="hidden" value="VENTA" />
+        <input id="mov-prod-codigo" type="hidden" value="" />
+
+        <div id="mov-sale-type-wrap" class="grid grid-cols-2 gap-1.5 p-1 bg-sand rounded-xl">
+          <button id="btn-sale-b2c" type="button"
+            class="py-2 rounded-lg text-xs sm:text-sm font-extrabold bg-white text-teal-800 shadow-xs transition">
+            Venta Directa (B2C)
+          </button>
+          <button id="btn-sale-b2b" type="button"
+            class="py-2 rounded-lg text-xs sm:text-sm font-bold text-stone-500 hover:text-stone-800 transition">
+            Empresa / Mayorista (B2B)
+          </button>
+        </div>
+
+        <div class="grid grid-cols-2 gap-3">
+          <div>
+            <label for="mov-cantidad" class="block text-xs font-bold text-stone-700 mb-1">Cantidad *</label>
+            <div class="flex items-center border border-stone-300 rounded-xl overflow-hidden bg-white">
+              <button id="btn-qty-minus" type="button" class="px-3 py-2.5 bg-sand hover:bg-stone-200 font-black text-stone-700">−</button>
+              <input id="mov-cantidad" type="number" min="1" step="1" required value="1"
+                class="w-full text-center font-extrabold text-base py-2 outline-none" />
+              <button id="btn-qty-plus" type="button" class="px-3 py-2.5 bg-sand hover:bg-stone-200 font-black text-stone-700">+</button>
+            </div>
+          </div>
+          <div>
+            <label id="mov-unit-price-label" for="mov-precio-unitario" class="block text-xs font-bold text-stone-700 mb-1">Precio Unit. (CLP)</label>
+            <input id="mov-precio-unitario" type="number" min="0" step="1" required value="0"
+              class="w-full px-3 py-2.5 rounded-xl border border-stone-300 font-extrabold text-base focus:border-teal-600 outline-none" />
+          </div>
+        </div>
+
+        <label id="mov-restock-cost-wrap" class="hidden flex items-center gap-2.5 p-3 rounded-xl bg-sky-50 border border-sky-200 cursor-pointer">
+          <input id="mov-restock-as-expense" type="checkbox" checked class="w-4 h-4 accent-sky-700 rounded" />
+          <span class="text-xs font-semibold text-sky-900">Registrar costo de reposición como gasto en Finanzas</span>
+        </label>
+
+        <div id="mov-merma-reason-wrap" class="hidden">
+          <label for="mov-merma-motivo" class="block text-xs font-bold text-stone-700 mb-1">Motivo de Salida</label>
+          <select id="mov-merma-motivo" class="w-full px-3 py-2.5 rounded-xl border border-stone-300 text-sm font-semibold bg-white outline-none">
+            <option value="Consumo interno del local">Consumo interno del local</option>
+            <option value="Producto vencido / merma">Producto vencido / merma</option>
+            <option value="Daño / rotura de envase">Daño / rotura de envase</option>
+            <option value="Muestra / cortesía cliente">Muestra / cortesía cliente</option>
+            <option value="Otro gasto de inventario">Otro gasto de inventario</option>
+          </select>
+        </div>
+
+        <div id="mov-b2b-fields" class="hidden space-y-2.5 p-3 rounded-xl bg-amber-50/70 border border-amber-200">
+          <p class="text-[11px] font-extrabold uppercase text-amber-800">Datos Empresa (Opcionales)</p>
+          <input id="mov-cliente-empresa" type="text" maxlength="120" placeholder="Razón Social / Empresa"
+            class="w-full px-3 py-2 rounded-lg border border-amber-200 bg-white text-sm outline-none" />
+          <div class="grid grid-cols-2 gap-2">
+            <input id="mov-rut-cliente" type="text" maxlength="20" placeholder="RUT (ej. 76.123.456-7)"
+              class="w-full px-3 py-2 rounded-lg border border-amber-200 bg-white text-sm outline-none" />
+            <input id="mov-b2b-factura" type="text" maxlength="40" placeholder="N° Factura"
+              class="w-full px-3 py-2 rounded-lg border border-amber-200 bg-white text-sm outline-none" />
+          </div>
+        </div>
+
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+          <div id="mov-docref-wrap">
+            <label for="mov-doc-ref" class="block text-xs font-bold text-stone-700 mb-1">N° Boleta / Guía (Opc.)</label>
+            <input id="mov-doc-ref" type="text" maxlength="40" placeholder="Ej. Bol. 1042"
+              class="w-full px-3 py-2 rounded-xl border border-stone-300 text-sm outline-none" />
+          </div>
+          <div>
+            <label for="mov-nota" class="block text-xs font-bold text-stone-700 mb-1">Nota (Opcional)</label>
+            <input id="mov-nota" type="text" maxlength="200" placeholder="Observación rápida..."
+              class="w-full px-3 py-2 rounded-xl border border-stone-300 text-sm outline-none" />
+          </div>
+        </div>
+
+        <div class="p-3.5 rounded-2xl bg-pine-900 text-paper flex items-center justify-between">
+          <span class="text-xs font-semibold text-teal-200/80">Total Operación</span>
+          <span id="mov-total-preview" class="text-2xl font-black text-amber-300">$0</span>
+        </div>
+
+        <div class="flex gap-2">
+          <button type="button" data-close-modal="modal-movimiento"
+            class="flex-1 py-3 rounded-xl bg-sand hover:bg-stone-200 text-stone-700 text-sm font-bold">Cancelar</button>
+          <button id="btn-submit-movimiento" type="submit"
+            class="flex-[2] py-3 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-sm font-extrabold shadow-xs">
+            Confirmar Operación
+          </button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- ===================================================================== -->
+  <!-- MODAL 3: GASTO OPERATIVO EXTERNO                                      -->
+  <!-- ===================================================================== -->
+  <div id="modal-gasto-operativo" class="modal-backdrop hidden fixed inset-0 z-50 bg-stone-950/60 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4">
+    <div class="bg-white w-full sm:max-w-md rounded-t-3xl sm:rounded-3xl shadow-2xl animate-slide-up">
+      <div class="px-5 py-4 border-b border-stone-100 flex items-center justify-between">
+        <div>
+          <h3 class="text-base font-extrabold text-stone-900">Registrar Gasto Operativo</h3>
+          <p class="text-xs text-stone-500">Egreso externo (no descuenta unidades de inventario)</p>
+        </div>
+        <button type="button" data-close-modal="modal-gasto-operativo" class="p-1.5 rounded-lg text-stone-400 hover:bg-stone-100 font-bold">✕</button>
+      </div>
+
+      <form id="form-gasto-operativo" class="p-5 space-y-3.5">
+        <div>
+          <label for="op-categoria" class="block text-xs font-bold text-stone-700 mb-1">Tipo de Gasto *</label>
+          <select id="op-categoria" class="w-full px-3 py-2.5 rounded-xl border border-stone-300 text-sm font-semibold bg-white outline-none">
+            <option value="Arriendo">Arriendo</option>
+            <option value="Luz / Agua / Internet">Luz / Agua / Internet</option>
+            <option value="Pago a Proveedores">Pago a Proveedores</option>
+            <option value="Transporte / Despacho">Transporte / Despacho</option>
+            <option value="Insumos / Bolsas / Limpieza">Insumos / Bolsas / Limpieza</option>
+            <option value="Sueldos / Personal">Sueldos / Personal</option>
+            <option value="Otro Gasto Operativo">Otro Gasto Operativo</option>
+          </select>
+        </div>
+
+        <div>
+          <label for="op-descripcion" class="block text-xs font-bold text-stone-700 mb-1">Descripción / Concepto *</label>
+          <input id="op-descripcion" type="text" required maxlength="150" placeholder="Ej. Cuenta de luz mes actual"
+            class="w-full px-3 py-2.5 rounded-xl border border-stone-300 text-sm outline-none focus:border-rose-500" />
+        </div>
+
+        <div class="grid grid-cols-2 gap-3">
+          <div>
+            <label for="op-monto" class="block text-xs font-bold text-rose-700 mb-1">Monto Total (CLP) *</label>
+            <input id="op-monto" type="number" min="1" step="1" required placeholder="Ej. 45000"
+              class="w-full px-3 py-2.5 rounded-xl border border-rose-300 bg-rose-50/40 font-extrabold text-base outline-none focus:border-rose-500" />
+          </div>
+          <div>
+            <label for="op-docref" class="block text-xs font-bold text-stone-700 mb-1">Boleta / Factura</label>
+            <input id="op-docref" type="text" maxlength="40" placeholder="Opcional"
+              class="w-full px-3 py-2.5 rounded-xl border border-stone-300 text-sm outline-none" />
+          </div>
+        </div>
+
+        <div>
+          <label for="op-nota" class="block text-xs font-bold text-stone-700 mb-1">Nota</label>
+          <input id="op-nota" type="text" maxlength="200" placeholder="Detalle adicional..."
+            class="w-full px-3 py-2.5 rounded-xl border border-stone-300 text-sm outline-none" />
+        </div>
+
+        <div class="flex gap-2 pt-2">
+          <button type="button" data-close-modal="modal-gasto-operativo"
+            class="flex-1 py-3 rounded-xl bg-sand hover:bg-stone-200 text-stone-700 text-sm font-bold">Cancelar</button>
+          <button type="submit"
+            class="flex-[2] py-3 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-sm font-extrabold shadow-xs">
+            Guardar Gasto
+          </button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- ===================================================================== -->
+  <!-- MODAL 4: ETIQUETA QR                                                  -->
+  <!-- ===================================================================== -->
+  <div id="modal-qr" class="modal-backdrop hidden fixed inset-0 z-50 bg-stone-950/60 backdrop-blur-xs flex items-center justify-center p-4">
+    <div class="bg-white w-full max-w-sm rounded-3xl shadow-2xl overflow-hidden animate-slide-up">
+      <div class="px-5 py-4 border-b border-stone-100 flex items-center justify-between">
+        <h3 class="text-base font-extrabold text-stone-900">Etiqueta QR del Producto</h3>
+        <button type="button" data-close-modal="modal-qr" class="p-1.5 rounded-lg text-stone-400 hover:bg-stone-100 font-bold">✕</button>
+      </div>
+
+      <div class="p-5 flex flex-col items-center text-center space-y-3">
+        <div id="qr-label-preview" class="w-full border-2 border-dashed border-stone-300 rounded-2xl p-4 bg-white flex flex-col items-center">
+          <p id="qr-prod-name" class="font-extrabold text-stone-900 text-base leading-tight mb-2">Nombre Producto</p>
+          <div id="qr-code-container" class="p-2 bg-white rounded-lg"></div>
+          <p id="qr-prod-code" class="font-mono text-xs font-bold text-stone-600 mt-2">QR-000</p>
+          <p id="qr-prod-price" class="text-lg font-black text-teal-800 mt-1">$0</p>
+        </div>
+
+        <div class="grid grid-cols-2 gap-2.5 w-full pt-1">
+          <button id="btn-download-qr" type="button"
+            class="py-2.5 px-3 rounded-xl bg-pine-900 hover:bg-pine-800 text-paper text-xs sm:text-sm font-bold transition">
+            ⬇ Descargar PNG
+          </button>
+          <button id="btn-print-qr" type="button"
+            class="py-2.5 px-3 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-xs sm:text-sm font-bold transition">
+            🖨 Imprimir
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ===================================================================== -->
+  <!-- MODAL 5: COMPARTIR CIERRE DIARIO (WHATSAPP)                           -->
+  <!-- ===================================================================== -->
+  <div id="modal-whatsapp" class="modal-backdrop hidden fixed inset-0 z-50 bg-stone-950/60 backdrop-blur-xs flex items-center justify-center p-4">
+    <div class="bg-white w-full max-w-md rounded-3xl shadow-2xl overflow-hidden animate-slide-up">
+      <div class="px-5 py-4 border-b border-stone-100 flex items-center justify-between">
+        <h3 class="text-base font-extrabold text-stone-900">Resumen de Cierre Diario</h3>
+        <button type="button" data-close-modal="modal-whatsapp" class="p-1.5 rounded-lg text-stone-400 hover:bg-stone-100 font-bold">✕</button>
+      </div>
+      <div class="p-5 space-y-3">
+        <textarea id="whatsapp-summary-text" rows="12" readonly
+          class="w-full p-3 rounded-xl border border-stone-300 bg-paper font-mono text-xs text-stone-800 outline-none"></textarea>
+        <div class="grid grid-cols-2 gap-2.5">
+          <button id="btn-copy-summary" type="button"
+            class="py-2.5 px-3 rounded-xl bg-pine-900 hover:bg-pine-800 text-paper text-sm font-bold transition">
+            📋 Copiar Texto
+          </button>
+          <a id="btn-open-whatsapp" href="#" target="_blank" rel="noopener noreferrer"
+            class="py-2.5 px-3 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-sm font-bold text-center transition">
+            💬 Abrir WhatsApp
+          </a>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ===================================================================== -->
+  <!-- MODAL 6: MI CUENTA Y GESTIÓN DE EQUIPO (USUARIOS)                     -->
+  <!-- ===================================================================== -->
+  <div id="modal-equipo" class="modal-backdrop hidden fixed inset-0 z-50 bg-stone-950/60 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4">
+    <div class="bg-white w-full sm:max-w-lg rounded-t-3xl sm:rounded-3xl shadow-2xl max-h-[92vh] overflow-y-auto animate-slide-up">
+      <div class="sticky top-0 bg-white px-5 py-4 border-b border-stone-100 flex items-center justify-between z-10">
+        <div>
+          <h3 class="text-base font-extrabold text-stone-900">Cuenta & Equipo</h3>
+          <p class="text-xs text-stone-500">Sesión persistente activa en este dispositivo</p>
+        </div>
+        <button type="button" data-close-modal="modal-equipo" class="p-1.5 rounded-lg text-stone-400 hover:bg-stone-100 font-bold">✕</button>
+      </div>
+
+      <div class="p-5 space-y-5">
+        <!-- Mi Perfil -->
+        <div class="p-4 rounded-2xl bg-paper border border-stone-200 space-y-3">
+          <div class="flex items-center justify-between gap-2">
+            <div class="min-w-0">
+              <p class="text-[11px] font-bold uppercase text-stone-400">Sesión actual</p>
+              <p id="profile-email-display" class="text-sm font-extrabold text-stone-900 truncate">usuario@correo.cl</p>
+            </div>
+            <span id="profile-role-badge" class="px-2.5 py-1 rounded-full text-[11px] font-black bg-teal-100 text-teal-900">ADMIN</span>
+          </div>
+
+          <form id="form-update-profile" class="flex gap-2">
+            <input id="profile-name-input" type="text" required maxlength="60" placeholder="Tu nombre visible en ventas"
+              class="flex-1 px-3 py-2 rounded-xl border border-stone-300 bg-white text-sm font-semibold outline-none focus:border-teal-600" />
+            <button type="submit" class="px-3.5 py-2 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-xs font-bold shrink-0">
+              Guardar
+            </button>
+          </form>
+
+          <button id="btn-logout-main" type="button"
+            class="w-full py-2.5 rounded-xl bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 text-xs font-extrabold transition">
+            Cerrar Sesión en este Dispositivo
+          </button>
+        </div>
+
+        <!-- Panel Admin: Crear y Gestionar Usuarios -->
+        <div id="admin-team-section" class="hidden space-y-4">
+          <div class="border-t border-stone-200 pt-4">
+            <h4 class="text-sm font-extrabold text-stone-900 mb-1">👥 Agregar Usuario al Equipo</h4>
+            <p class="text-xs text-stone-500 mb-3">Crea cuentas para tus cajeros o bodegueros sin cerrar tu sesión de Administrador.</p>
+
+            <form id="form-create-user" class="space-y-2.5 p-3.5 rounded-2xl bg-sand/50 border border-stone-200/90">
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <input id="new-user-name" type="text" required maxlength="60" placeholder="Nombre (ej. Camila Rojas)"
+                  class="px-3 py-2 rounded-xl border border-stone-300 bg-white text-sm outline-none focus:border-teal-600" />
+                <input id="new-user-email" type="email" required maxlength="100" placeholder="Correo (ej. camila@local.cl)"
+                  class="px-3 py-2 rounded-xl border border-stone-300 bg-white text-sm outline-none focus:border-teal-600" />
+              </div>
+              <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                <input id="new-user-password" type="password" required minlength="6" placeholder="Contraseña (mín. 6)"
+                  class="px-3 py-2 rounded-xl border border-stone-300 bg-white text-sm outline-none focus:border-teal-600" />
+                <select id="new-user-role" class="px-3 py-2 rounded-xl border border-stone-300 bg-white text-sm font-semibold outline-none">
+                  <option value="CAJERO">Rol: Cajero</option>
+                  <option value="BODEGA">Rol: Bodega</option>
+                  <option value="ADMIN">Rol: Admin</option>
+                </select>
+                <select id="new-user-device" class="px-3 py-2 rounded-xl border border-stone-300 bg-white text-sm font-semibold outline-none">
+                  <option value="Caja 1">Caja 1</option>
+                  <option value="Caja 2">Caja 2</option>
+                  <option value="Bodega">Bodega</option>
+                  <option value="Móvil 1">Móvil 1</option>
+                </select>
+              </div>
+              <button id="btn-create-user-submit" type="submit"
+                class="w-full py-2.5 rounded-xl bg-pine-900 hover:bg-pine-800 text-paper text-xs sm:text-sm font-extrabold transition">
+                + Crear Cuenta de Usuario
+              </button>
+            </form>
+          </div>
+
+          <!-- Lista de Usuarios del Equipo -->
+          <div class="space-y-2">
+            <h4 class="text-xs font-extrabold uppercase tracking-wider text-stone-500">Usuarios Registrados</h4>
+            <div id="team-users-list" class="divide-y divide-stone-100 border border-stone-200 rounded-2xl overflow-hidden bg-white">
+              <p class="p-4 text-center text-xs text-stone-400">Cargando usuarios...</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Hidden Print Container for QR Label -->
+  <div id="print-label-area" class="hidden"></div>
+
+  <!-- Toast Notifications -->
+  <div id="toast-container" class="fixed top-16 right-3 left-3 sm:left-auto sm:w-80 z-50 space-y-2 pointer-events-none"></div>
+
+  <!-- Main Application ES Module -->
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
