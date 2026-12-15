@@ -320,6 +320,30 @@
         </div>
 
         <!-- =============================================================== -->
+        <!-- BOTONES RÁPIDOS DE SERVICIOS (SIN CÓDIGO DE BARRAS)             -->
+        <!-- =============================================================== -->
+        <div class="warm-card rounded-3xl p-4 sm:p-5 space-y-3">
+          <div class="flex items-center justify-between gap-2">
+            <div>
+              <h3 class="text-sm font-extrabold text-stone-900 flex items-center gap-1.5">
+                <span>⚡</span> Servicios y Accesos Rápidos
+              </h3>
+              <p class="text-[11px] text-stone-500">1 toque suma directo al carrito (sin descontar stock)</p>
+            </div>
+            <button id="btn-open-servicios" type="button"
+              class="px-2.5 py-1.5 rounded-xl bg-sand hover:bg-stone-200 border border-stone-200 text-stone-800 text-xs font-bold shrink-0 transition">
+              ⚙️ Editar
+            </button>
+          </div>
+          <div id="quick-services-grid" class="grid grid-cols-2 sm:grid-cols-3 gap-2">
+            <button id="btn-seed-services-inline" type="button"
+              class="col-span-2 sm:col-span-3 py-3 px-4 rounded-2xl border-2 border-dashed border-amber-300 bg-amber-50/60 hover:bg-amber-100/70 text-amber-900 text-xs sm:text-sm font-extrabold transition">
+              ✨ Activar botones rápidos de Librería (Fotocopias, Impresión, Anillado, Bolsa...)
+            </button>
+          </div>
+        </div>
+
+        <!-- =============================================================== -->
         <!-- CARRITO RÁPIDO MULTI-PRODUCTO                                   -->
         <!-- =============================================================== -->
         <div id="pos-cart-card" class="hidden warm-card rounded-3xl border-2 border-amber-400 overflow-hidden animate-slide-up">
@@ -376,8 +400,27 @@
                 class="w-full px-3 py-2 rounded-xl border border-stone-300 bg-paper/40 text-xs sm:text-sm outline-none" />
             </div>
 
-            <!-- Quick Change Calculator (Calculadora de Vuelto) -->
-            <div class="grid grid-cols-2 gap-2.5 p-3 rounded-2xl bg-sand/70 border border-stone-200/80 items-center">
+            <!-- Medio de Pago Selector (Efectivo / Tarjeta / Transferencia) -->
+            <div class="space-y-1.5">
+              <p class="text-[11px] font-extrabold uppercase tracking-wider text-stone-500">Medio de Pago</p>
+              <div class="grid grid-cols-3 gap-1.5 p-1 bg-sand rounded-xl">
+                <button type="button" data-cart-pay="EFECTIVO"
+                  class="cart-pay-btn py-2 rounded-lg text-xs font-extrabold bg-white text-teal-900 shadow-xs transition">
+                  💵 Efectivo
+                </button>
+                <button type="button" data-cart-pay="TARJETA"
+                  class="cart-pay-btn py-2 rounded-lg text-xs font-bold text-stone-500 hover:text-stone-800 transition">
+                  💳 Tarjeta
+                </button>
+                <button type="button" data-cart-pay="TRANSFERENCIA"
+                  class="cart-pay-btn py-2 rounded-lg text-xs font-bold text-stone-500 hover:text-stone-800 transition">
+                  🏦 Transf.
+                </button>
+              </div>
+            </div>
+
+            <!-- Quick Change Calculator (Calculadora de Vuelto - solo Efectivo) -->
+            <div id="cart-cash-calc-box" class="grid grid-cols-2 gap-2.5 p-3 rounded-2xl bg-sand/70 border border-stone-200/80 items-center">
               <div>
                 <label for="cart-cash-received" class="block text-[11px] font-bold text-stone-600 mb-1">Efectivo recibido (opc.)</label>
                 <input id="cart-cash-received" type="number" min="0" step="100" placeholder="Ej. 10000"
@@ -713,6 +756,64 @@
           </div>
         </div>
 
+        <!-- Desglose por Medio de Pago + Arqueo de Caja Física -->
+        <div class="warm-card rounded-3xl p-4 sm:p-5 space-y-4">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 class="text-sm font-extrabold text-stone-900">💵 Medios de Pago & Arqueo de Caja Física</h3>
+              <p class="text-[11px] text-stone-500">Cuadratura automática de billetes en caja vs. banco/tarjetas</p>
+            </div>
+            <span id="arqueo-status-pill" class="px-2.5 py-1 rounded-full text-[11px] font-extrabold bg-sand text-stone-600">Sin conteo final</span>
+          </div>
+
+          <!-- Ventas por Medio de Pago -->
+          <div class="grid grid-cols-3 gap-2 text-center">
+            <div class="p-3 rounded-2xl bg-teal-50/70 border border-teal-200/80">
+              <p class="text-[11px] font-bold text-teal-800">💵 Efectivo</p>
+              <p id="day-pay-efectivo" class="text-base sm:text-lg font-black text-teal-950 mt-0.5">$0</p>
+            </div>
+            <div class="p-3 rounded-2xl bg-indigo-50/70 border border-indigo-200/80">
+              <p class="text-[11px] font-bold text-indigo-800">💳 Tarjeta</p>
+              <p id="day-pay-tarjeta" class="text-base sm:text-lg font-black text-indigo-950 mt-0.5">$0</p>
+            </div>
+            <div class="p-3 rounded-2xl bg-amber-50/70 border border-amber-200/80">
+              <p class="text-[11px] font-bold text-amber-800">🏦 Transf.</p>
+              <p id="day-pay-transferencia" class="text-base sm:text-lg font-black text-amber-950 mt-0.5">$0</p>
+            </div>
+          </div>
+
+          <!-- Fórmula de Caja Física -->
+          <form id="form-arqueo-caja" class="p-3.5 rounded-2xl bg-paper border border-stone-200 space-y-3">
+            <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5 items-end">
+              <div>
+                <label for="arqueo-fondo-inicial" class="block text-[11px] font-bold text-stone-600 mb-1">Fondo Inicial / Sencillo</label>
+                <input id="arqueo-fondo-inicial" type="number" min="0" step="100" value="0"
+                  class="w-full px-3 py-2 rounded-xl border border-stone-300 bg-white font-extrabold text-sm outline-none focus:border-teal-600" />
+              </div>
+              <div>
+                <label for="arqueo-efectivo-contado" class="block text-[11px] font-bold text-stone-600 mb-1">Efectivo Contado al Cierre</label>
+                <input id="arqueo-efectivo-contado" type="number" min="0" step="100" placeholder="Contar billetes..."
+                  class="w-full px-3 py-2 rounded-xl border border-stone-300 bg-white font-extrabold text-sm outline-none focus:border-teal-600" />
+              </div>
+              <button type="submit"
+                class="w-full py-2.5 px-3 rounded-xl bg-pine-900 hover:bg-pine-800 text-paper text-xs sm:text-sm font-extrabold transition">
+                💾 Guardar Arqueo
+              </button>
+            </div>
+
+            <div class="pt-2.5 border-t border-stone-200/80 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div class="text-stone-600 space-y-0.5">
+                <p>Gastos pagados en efectivo: <strong id="arqueo-gastos-efectivo" class="text-rose-700">$0</strong></p>
+                <p>Debería haber en caja física: <strong id="arqueo-esperado" class="text-teal-900 text-sm">$0</strong></p>
+              </div>
+              <div class="text-right">
+                <p class="text-[10px] font-bold uppercase text-stone-400">Diferencia</p>
+                <p id="arqueo-diferencia" class="text-base font-black text-stone-700">—</p>
+              </div>
+            </div>
+          </form>
+        </div>
+
         <!-- Audited Chronological History -->
         <div class="warm-card rounded-3xl overflow-hidden">
           <div class="p-4 sm:p-5 border-b border-stone-100 flex flex-wrap items-center justify-between gap-2">
@@ -972,6 +1073,25 @@
           </div>
         </div>
 
+        <!-- Medio de Pago (para Ventas y Reposición con costo) -->
+        <div id="mov-pay-method-wrap" class="space-y-1.5">
+          <label class="block text-xs font-bold text-stone-700">Medio de Pago</label>
+          <div class="grid grid-cols-3 gap-1.5 p-1 bg-sand rounded-xl">
+            <button type="button" data-mov-pay="EFECTIVO"
+              class="mov-pay-btn py-2 rounded-lg text-xs font-extrabold bg-white text-teal-900 shadow-xs transition">
+              💵 Efectivo
+            </button>
+            <button type="button" data-mov-pay="TARJETA"
+              class="mov-pay-btn py-2 rounded-lg text-xs font-bold text-stone-500 hover:text-stone-800 transition">
+              💳 Tarjeta
+            </button>
+            <button type="button" data-mov-pay="TRANSFERENCIA"
+              class="mov-pay-btn py-2 rounded-lg text-xs font-bold text-stone-500 hover:text-stone-800 transition">
+              🏦 Transf.
+            </button>
+          </div>
+        </div>
+
         <div class="p-3.5 rounded-2xl bg-pine-900 text-paper flex items-center justify-between">
           <span class="text-xs font-semibold text-teal-200/80">Total Operación</span>
           <span id="mov-total-preview" class="text-2xl font-black text-amber-300">$0</span>
@@ -1035,10 +1155,20 @@
           </div>
         </div>
 
-        <div>
-          <label for="op-nota" class="block text-xs font-bold text-stone-700 mb-1">Nota</label>
-          <input id="op-nota" type="text" maxlength="200" placeholder="Detalle adicional..."
-            class="w-full px-3 py-2.5 rounded-xl border border-stone-300 text-sm outline-none" />
+        <div class="grid grid-cols-2 gap-3">
+          <div>
+            <label for="op-metodo-pago" class="block text-xs font-bold text-stone-700 mb-1">¿Cómo se pagó?</label>
+            <select id="op-metodo-pago" class="w-full px-3 py-2 rounded-xl border border-stone-300 text-sm font-semibold bg-white outline-none">
+              <option value="EFECTIVO">💵 Efectivo (Caja)</option>
+              <option value="TRANSFERENCIA">🏦 Transferencia / Banco</option>
+              <option value="TARJETA">💳 Tarjeta</option>
+            </select>
+          </div>
+          <div>
+            <label for="op-nota" class="block text-xs font-bold text-stone-700 mb-1">Nota</label>
+            <input id="op-nota" type="text" maxlength="200" placeholder="Detalle adicional..."
+              class="w-full px-3 py-2 rounded-xl border border-stone-300 text-sm outline-none" />
+          </div>
         </div>
 
         <div class="flex gap-2 pt-2">
@@ -1190,6 +1320,52 @@
             <div id="team-users-list" class="divide-y divide-stone-100 border border-stone-200 rounded-2xl overflow-hidden bg-white">
               <p class="p-4 text-center text-xs text-stone-400">Cargando usuarios...</p>
             </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ===================================================================== -->
+  <!-- MODAL 7: CONFIGURAR BOTONES RÁPIDOS DE SERVICIOS                      -->
+  <!-- ===================================================================== -->
+  <div id="modal-servicios" class="modal-backdrop hidden fixed inset-0 z-50 bg-stone-950/60 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4">
+    <div class="bg-white w-full sm:max-w-md rounded-t-3xl sm:rounded-3xl shadow-2xl max-h-[90vh] overflow-y-auto animate-slide-up">
+      <div class="sticky top-0 bg-white px-5 py-4 border-b border-stone-100 flex items-center justify-between z-10">
+        <div>
+          <h3 class="text-base font-extrabold text-stone-900">⚡ Servicios & Accesos Rápidos</h3>
+          <p class="text-xs text-stone-500">Botones de 1 toque sincronizados en todas las cajas</p>
+        </div>
+        <button type="button" data-close-modal="modal-servicios" class="p-1.5 rounded-lg text-stone-400 hover:bg-stone-100 font-bold">✕</button>
+      </div>
+
+      <div class="p-5 space-y-4">
+        <form id="form-add-servicio" class="p-3.5 rounded-2xl bg-sand/60 border border-stone-200 space-y-2.5">
+          <p class="text-xs font-extrabold text-stone-800">+ Nuevo Botón Rápido</p>
+          <div class="grid grid-cols-4 gap-2">
+            <input id="srv-emoji" type="text" maxlength="6" value="📄" placeholder="📄"
+              class="col-span-1 px-2 py-2 rounded-xl border border-stone-300 bg-white text-center text-base outline-none" />
+            <input id="srv-nombre" type="text" required maxlength="60" placeholder="Ej. Fotocopia B/N"
+              class="col-span-3 px-3 py-2 rounded-xl border border-stone-300 bg-white text-sm font-semibold outline-none focus:border-teal-600" />
+          </div>
+          <div class="flex gap-2">
+            <input id="srv-precio" type="number" min="0" step="1" required placeholder="Precio CLP (ej. 100)"
+              class="flex-1 px-3 py-2 rounded-xl border border-stone-300 bg-white text-sm font-extrabold outline-none focus:border-teal-600" />
+            <button type="submit" class="px-4 py-2 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-xs sm:text-sm font-extrabold shrink-0">
+              Agregar
+            </button>
+          </div>
+        </form>
+
+        <button id="btn-seed-services-modal" type="button"
+          class="w-full py-2.5 rounded-xl bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-900 text-xs font-extrabold transition">
+          ✨ Cargar Pack Librería (Fotocopia B/N, Color, Impresión, Plastificado, Anillado, Bolsa)
+        </button>
+
+        <div class="space-y-1.5">
+          <p class="text-[11px] font-extrabold uppercase tracking-wider text-stone-500">Botones Activos</p>
+          <div id="servicios-manage-list" class="divide-y divide-stone-100 border border-stone-200 rounded-2xl overflow-hidden bg-white">
+            <p class="p-4 text-center text-xs text-stone-400">Aún no has creado botones rápidos.</p>
           </div>
         </div>
       </div>

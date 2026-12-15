@@ -94,13 +94,17 @@ const state = {
   // Datos sincronizados en tiempo real desde Firestore
   productsMap: new Map(),
   productsList: [],
+  servicesList: [],
+  dailyCaja: null, // { fondoInicial, efectivoContado, arqueoCerrado, nota }
   monthMovements: [],
   dailyMovements: [],
   todayMovements: [],
 
   // Carrito multi-producto
-  cart: [], // [{ codigo, nombre, cantidad, precioUnitario, stockMax }]
+  cart: [], // [{ codigo, nombre, cantidad, precioUnitario, esServicio }]
   cartChannel: "B2C", // 'B2C' | 'B2B'
+  cartPayMethod: "EFECTIVO", // 'EFECTIVO' | 'TARJETA' | 'TRANSFERENCIA'
+  movPayMethod: "EFECTIVO",
 
   // Filtros y selecciones
   selectedMonth: getLocalMonthStr(),
@@ -128,6 +132,8 @@ const state = {
 
   // Desuscripciones de onSnapshot
   unsubProducts: null,
+  unsubServices: null,
+  unsubCaja: null,
   unsubMonth: null,
   unsubDaily: null,
   unsubToday: null,
@@ -368,6 +374,8 @@ function showAppShell() {
 
 function stopAllListeners() {
   if (state.unsubProducts) { state.unsubProducts(); state.unsubProducts = null; }
+  if (state.unsubServices) { state.unsubServices(); state.unsubServices = null; }
+  if (state.unsubCaja) { state.unsubCaja(); state.unsubCaja = null; }
   if (state.unsubMonth) { state.unsubMonth(); state.unsubMonth = null; }
   if (state.unsubDaily) { state.unsubDaily(); state.unsubDaily = null; }
   if (state.unsubToday) { state.unsubToday(); state.unsubToday = null; }
@@ -765,9 +773,53 @@ function startRealtimeListeners() {
     (err) => handleFirestoreError("productos", err)
   );
 
+  subscribeServices();
   subscribeMonthMovements(state.selectedMonth);
   subscribeDailyMovements(state.selectedDate);
+  subscribeDailyCaja(state.selectedDate);
   subscribeTodayMovements();
+}
+
+function subscribeServices() {
+  if (!state.user) return;
+  if (state.unsubServices) state.unsubServices();
+
+  state.unsubServices = onSnapshot(
+    collection(db, "servicios"),
+    (snapshot) => {
+      const list = [];
+      snapshot.forEach((docSnap) => list.push({ id: docSnap.id, ...docSnap.data() }));
+      list.sort((a, b) => (Number(a.orden) || 0) - (Number(b.orden) || 0) || (a.nombre || "").localeCompare(b.nombre || "", "es-CL"));
+      state.servicesList = list;
+      renderQuickServices();
+    },
+    (err) => console.warn("Servicios rápidos:", err)
+  );
+}
+
+function subscribeDailyCaja(fechaDia) {
+  if (!state.user) return;
+  if (state.unsubCaja) state.unsubCaja();
+
+  state.unsubCaja = onSnapshot(
+    doc(db, "cajas", fechaDia),
+    (docSnap) => {
+      state.dailyCaja = docSnap.exists() ? docSnap.data() : null;
+      const fondoInput = document.getElementById("arqueo-fondo-inicial");
+      const contadoInput = document.getElementById("arqueo-efectivo-contado");
+      if (fondoInput && document.activeElement !== fondoInput) {
+        fondoInput.value = state.dailyCaja ? Number(state.dailyCaja.fondoInicial) || 0 : 0;
+      }
+      if (contadoInput && document.activeElement !== contadoInput) {
+        contadoInput.value =
+          state.dailyCaja && state.dailyCaja.arqueoCerrado
+            ? Number(state.dailyCaja.efectivoContado) || 0
+            : "";
+      }
+      renderCashReconciliation();
+    },
+    (err) => console.warn("Arqueo caja:", err)
+  );
 }
 
 function subscribeMonthMovements(mesAnio) {
@@ -829,6 +881,13 @@ function subscribeTodayMovements() {
   );
 }
 
+const PAYMENT_META = {
+  EFECTIVO: { label: "Efectivo", short: "💵 Efectivo", badge: "bg-teal-50 text-teal-900 border-teal-200" },
+  TARJETA: { label: "Tarjeta", short: "💳 Tarjeta", badge: "bg-indigo-50 text-indigo-900 border-indigo-200" },
+  TRANSFERENCIA: { label: "Transferencia", short: "🏦 Transf.", badge: "bg-amber-50 text-amber-900 border-amber-200" },
+  NO_APLICA: { label: "—", short: "", badge: "" },
+};
+
 // =============================================================================
 // 7. OPERACIONES ATÓMICAS DE STOCK (INDIVIDUAL Y CARRITO MULTI-PRODUCTO)
 // =============================================================================
@@ -839,6 +898,7 @@ function buildMovementDoc({
   productoNombre,
   cantidad,
   montoTotal,
+  metodoPago = "EFECTIVO",
   clienteEmpresa = "",
   rutCliente = "",
   documentoRef = "",
@@ -853,6 +913,7 @@ function buildMovementDoc({
     productoNombre,
     cantidad,
     montoTotal,
+    metodoPago,
     clienteEmpresa: clienteEmpresa.trim(),
     rutCliente: rutCliente.trim(),
     documentoRef: documentoRef.trim(),
@@ -868,6 +929,7 @@ async function executeStockOperation({
   tipo,
   cantidad,
   montoTotal,
+  metodoPago = "EFECTIVO",
   clienteEmpresa = "",
   rutCliente = "",
   documentoRef = "",
@@ -907,6 +969,7 @@ async function executeStockOperation({
             productoNombre: prodData.nombre || codigo,
             cantidad: qty,
             montoTotal: total,
+            metodoPago,
             clienteEmpresa,
             rutCliente,
             documentoRef,
@@ -942,6 +1005,7 @@ async function executeStockOperation({
       productoNombre: cachedProd.nombre || codigo,
       cantidad: qty,
       montoTotal: total,
+      metodoPago,
       clienteEmpresa,
       rutCliente,
       documentoRef,
@@ -953,11 +1017,12 @@ async function executeStockOperation({
   return true;
 }
 
-// Cobro Atómico Multi-Producto del Carrito
+// Cobro Atómico Multi-Producto del Carrito (soporta productos con stock + servicios sin stock)
 async function checkoutCart() {
   if (state.cart.length === 0) return;
 
   const tipo = state.cartChannel === "B2B" ? "VENTA_B2B" : "VENTA_B2C";
+  const metodoPago = state.cartPayMethod || "EFECTIVO";
   const clienteEmpresa = tipo === "VENTA_B2B" ? document.getElementById("cart-cliente-empresa").value.trim() : "";
   const rutCliente = tipo === "VENTA_B2B" ? document.getElementById("cart-rut-cliente").value.trim() : "";
   const documentoRef =
@@ -977,12 +1042,15 @@ async function checkoutCart() {
   btn.textContent = "Procesando...";
 
   try {
+    const physicalItems = cartItems.filter((i) => !i.esServicio);
+    const serviceItems = cartItems.filter((i) => i.esServicio);
+
     if (navigator.onLine) {
       try {
         await runTransaction(db, async (tx) => {
-          // 1) Leer todos los productos del carrito primero (regla de Firestore Transactions)
+          // 1) Leer solo productos físicos con stock
           const snapshots = [];
-          for (const item of cartItems) {
+          for (const item of physicalItems) {
             const ref = doc(db, "productos", item.codigo);
             const snap = await tx.get(ref);
             if (!snap.exists()) {
@@ -997,13 +1065,12 @@ async function checkoutCart() {
             snapshots.push({ ref, data: snap.data(), item });
           }
 
-          // 2) Aplicar todas las rebajas y movimientos atómicamente
+          // 2) Rebajar stock y registrar movimientos de productos físicos
           for (const { ref, data, item } of snapshots) {
             const newStock = (Number(data.stockActual) || 0) - item.cantidad;
             tx.update(ref, { stockActual: newStock, updatedAt: serverTimestamp() });
-            const movRef = doc(collection(db, "movimientos"));
             tx.set(
-              movRef,
+              doc(collection(db, "movimientos")),
               buildMovementDoc({
                 now,
                 tipo,
@@ -1011,6 +1078,27 @@ async function checkoutCart() {
                 productoNombre: data.nombre || item.nombre,
                 cantidad: item.cantidad,
                 montoTotal: item.cantidad * item.precioUnitario,
+                metodoPago,
+                clienteEmpresa,
+                rutCliente,
+                documentoRef,
+                nota: notaFinal,
+              })
+            );
+          }
+
+          // 3) Registrar servicios rápidos (sin tocar stock)
+          for (const item of serviceItems) {
+            tx.set(
+              doc(collection(db, "movimientos")),
+              buildMovementDoc({
+                now,
+                tipo,
+                productoCodigo: item.codigo,
+                productoNombre: item.nombre,
+                cantidad: item.cantidad,
+                montoTotal: item.cantidad * item.precioUnitario,
+                metodoPago,
                 clienteEmpresa,
                 rutCliente,
                 documentoRef,
@@ -1026,11 +1114,10 @@ async function checkoutCart() {
             String(err?.message || "").toLowerCase().includes("offline"));
         if (!isOfflineErr) throw err;
 
-        // Caer a batch offline si se perdió la red justo al cobrar
-        commitOfflineCartBatch(cartItems, { now, tipo, clienteEmpresa, rutCliente, documentoRef, notaFinal });
+        commitOfflineCartBatch(cartItems, { now, tipo, metodoPago, clienteEmpresa, rutCliente, documentoRef, notaFinal });
       }
     } else {
-      commitOfflineCartBatch(cartItems, { now, tipo, clienteEmpresa, rutCliente, documentoRef, notaFinal });
+      commitOfflineCartBatch(cartItems, { now, tipo, metodoPago, clienteEmpresa, rutCliente, documentoRef, notaFinal });
     }
 
     // Limpiar carrito y campos
@@ -1045,7 +1132,7 @@ async function checkoutCart() {
 
     playBeep("checkout");
     vibrateFeedback([80, 50, 120]);
-    showToast(`¡Venta cobrada! ${cartItems.length} producto(s) · ${formatCLP(totalSale)}`);
+    showToast(`¡Venta cobrada (${PAYMENT_META[metodoPago]?.label})! ${formatCLP(totalSale)}`);
   } catch (err) {
     playBeep("error");
     showToast(err.message || "Error al cobrar el carrito.", "error");
@@ -1057,6 +1144,7 @@ async function checkoutCart() {
 
 function commitOfflineCartBatch(cartItems, meta) {
   for (const item of cartItems) {
+    if (item.esServicio) continue;
     const cached = state.productsMap.get(item.codigo);
     if (!cached || (Number(cached.stockActual) || 0) < item.cantidad) {
       throw new Error(`Stock insuficiente en caché local para "${item.nombre}".`);
@@ -1064,11 +1152,14 @@ function commitOfflineCartBatch(cartItems, meta) {
   }
   const batch = writeBatch(db);
   for (const item of cartItems) {
-    const ref = doc(db, "productos", item.codigo);
-    batch.update(ref, { stockActual: increment(-item.cantidad), updatedAt: serverTimestamp() });
-    const movRef = doc(collection(db, "movimientos"));
+    if (!item.esServicio) {
+      batch.update(doc(db, "productos", item.codigo), {
+        stockActual: increment(-item.cantidad),
+        updatedAt: serverTimestamp(),
+      });
+    }
     batch.set(
-      movRef,
+      doc(collection(db, "movimientos")),
       buildMovementDoc({
         now: meta.now,
         tipo: meta.tipo,
@@ -1076,6 +1167,7 @@ function commitOfflineCartBatch(cartItems, meta) {
         productoNombre: item.nombre,
         cantidad: item.cantidad,
         montoTotal: item.cantidad * item.precioUnitario,
+        metodoPago: meta.metodoPago,
         clienteEmpresa: meta.clienteEmpresa,
         rutCliente: meta.rutCliente,
         documentoRef: meta.documentoRef,
@@ -1143,8 +1235,9 @@ function setCartChannel(channel) {
     b2bBox.classList.remove("hidden");
   }
 
-  // Actualizar precios sugeridos en ítems del carrito según B2C/B2B
+  // Actualizar precios sugeridos en ítems físicos del carrito según B2C/B2B
   state.cart.forEach((item) => {
+    if (item.esServicio) return;
     const prod = state.productsMap.get(item.codigo);
     if (!prod) return;
     item.precioUnitario =
@@ -1153,6 +1246,161 @@ function setCartChannel(channel) {
         : Number(prod.precioVentaB2C) || 0;
   });
   renderCart();
+}
+
+function setCartPayMethod(method) {
+  state.cartPayMethod = method;
+  document.querySelectorAll(".cart-pay-btn").forEach((btn) => {
+    const active = btn.dataset.cartPay === method;
+    btn.className = active
+      ? "cart-pay-btn py-2 rounded-lg text-xs font-extrabold bg-white text-teal-900 shadow-xs transition"
+      : "cart-pay-btn py-2 rounded-lg text-xs font-bold text-stone-500 hover:text-stone-800 transition";
+  });
+  document.getElementById("cart-cash-calc-box")?.classList.toggle("hidden", method !== "EFECTIVO");
+}
+
+function setMovPayMethod(method) {
+  state.movPayMethod = method;
+  document.querySelectorAll(".mov-pay-btn").forEach((btn) => {
+    const active = btn.dataset.movPay === method;
+    btn.className = active
+      ? "mov-pay-btn py-2 rounded-lg text-xs font-extrabold bg-white text-teal-900 shadow-xs transition"
+      : "mov-pay-btn py-2 rounded-lg text-xs font-bold text-stone-500 hover:text-stone-800 transition";
+  });
+}
+
+function addServiceToCart(service) {
+  if (!service) return;
+  const code = `SRV-${service.id}`;
+  const displayName = `${service.emoji ? service.emoji + " " : ""}${service.nombre}`.trim();
+  const existing = state.cart.find((i) => i.codigo === code);
+  if (existing) {
+    existing.cantidad += 1;
+  } else {
+    state.cart.push({
+      codigo: code,
+      nombre: displayName,
+      cantidad: 1,
+      precioUnitario: Number(service.precio) || 0,
+      esServicio: true,
+    });
+  }
+  playBeep("success");
+  vibrateFeedback(60);
+  renderCart();
+  showToast(`+1 ${service.nombre} en carrito`, "info");
+}
+
+function renderQuickServices() {
+  const grid = document.getElementById("quick-services-grid");
+  const manageList = document.getElementById("servicios-manage-list");
+  if (!grid) return;
+
+  if (state.servicesList.length === 0) {
+    grid.innerHTML = `
+      <button id="btn-seed-services-inline" type="button"
+        class="col-span-2 sm:col-span-3 py-3 px-4 rounded-2xl border-2 border-dashed border-amber-300 bg-amber-50/60 hover:bg-amber-100/70 text-amber-900 text-xs sm:text-sm font-extrabold transition">
+        ✨ Activar botones rápidos de Librería (Fotocopias, Impresión, Anillado, Bolsa...)
+      </button>`;
+    if (manageList) {
+      manageList.innerHTML = `<p class="p-4 text-center text-xs text-stone-400">Aún no has creado botones rápidos.</p>`;
+    }
+    return;
+  }
+
+  grid.innerHTML = state.servicesList
+    .map(
+      (s) => `
+      <button type="button" data-quick-srv="${escapeHtml(s.id)}"
+        class="p-2.5 rounded-2xl bg-paper hover:bg-amber-50 active:scale-[0.98] border border-stone-200 hover:border-amber-300 text-left flex items-center justify-between gap-2 transition">
+        <div class="min-w-0 flex items-center gap-2">
+          <span class="text-lg shrink-0">${escapeHtml(s.emoji || "⚡")}</span>
+          <span class="font-extrabold text-xs text-stone-800 truncate">${escapeHtml(s.nombre)}</span>
+        </div>
+        <span class="text-xs font-black text-teal-800 shrink-0">${formatCLP(s.precio)}</span>
+      </button>`
+    )
+    .join("");
+
+  if (manageList) {
+    manageList.innerHTML = state.servicesList
+      .map(
+        (s) => `
+        <div class="p-3 flex items-center justify-between gap-2">
+          <div class="flex items-center gap-2 min-w-0">
+            <span class="text-base">${escapeHtml(s.emoji || "⚡")}</span>
+            <div class="min-w-0">
+              <p class="font-extrabold text-sm text-stone-900 truncate">${escapeHtml(s.nombre)}</p>
+              <p class="text-xs font-bold text-teal-800">${formatCLP(s.precio)}</p>
+            </div>
+          </div>
+          <button type="button" data-del-srv="${escapeHtml(s.id)}"
+            class="px-2.5 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-600 text-xs font-bold">
+            Eliminar
+          </button>
+        </div>`
+      )
+      .join("");
+  }
+}
+
+async function seedDefaultServices() {
+  const defaults = [
+    { id: "fotocopia-bn", emoji: "📄", nombre: "Fotocopia B/N", precio: 100, orden: 1 },
+    { id: "fotocopia-color", emoji: "🎨", nombre: "Fotocopia Color", precio: 300, orden: 2 },
+    { id: "impresion", emoji: "🖨️", nombre: "Impresión Hoja", precio: 200, orden: 3 },
+    { id: "plastificado", emoji: "✨", nombre: "Plastificado", precio: 800, orden: 4 },
+    { id: "anillado", emoji: "📚", nombre: "Anillado", precio: 1500, orden: 5 },
+    { id: "bolsa", emoji: "🛍️", nombre: "Bolsa Comercio", precio: 100, orden: 6 },
+  ];
+  try {
+    const batch = writeBatch(db);
+    defaults.forEach((s) => {
+      batch.set(
+        doc(db, "servicios", s.id),
+        { emoji: s.emoji, nombre: s.nombre, precio: s.precio, orden: s.orden, updatedAt: serverTimestamp() },
+        { merge: true }
+      );
+    });
+    await batch.commit();
+    playBeep("success");
+    showToast("6 botones rápidos de Librería activados en todas tus cajas.");
+  } catch (err) {
+    handleFirestoreError("servicios", err);
+  }
+}
+
+async function handleAddServicio(e) {
+  e.preventDefault();
+  const emoji = (document.getElementById("srv-emoji").value || "⚡").trim().slice(0, 6);
+  const nombre = document.getElementById("srv-nombre").value.trim().slice(0, 60);
+  const precio = Math.max(0, Math.round(Number(document.getElementById("srv-precio").value) || 0));
+  if (!nombre) return;
+
+  try {
+    await addDoc(collection(db, "servicios"), {
+      emoji,
+      nombre,
+      precio,
+      orden: state.servicesList.length + 1,
+      updatedAt: serverTimestamp(),
+    });
+    document.getElementById("srv-nombre").value = "";
+    document.getElementById("srv-precio").value = "";
+    playBeep("success");
+    showToast(`Botón "${nombre}" agregado.`);
+  } catch (err) {
+    handleFirestoreError("agregar-servicio", err);
+  }
+}
+
+async function deleteServicio(id) {
+  try {
+    await deleteDoc(doc(db, "servicios", id));
+    showToast("Botón rápido eliminado.", "info");
+  } catch (err) {
+    handleFirestoreError("eliminar-servicio", err);
+  }
 }
 
 function updateCartChangeCalc() {
@@ -1190,16 +1438,19 @@ function renderCart() {
 
   listEl.innerHTML = state.cart
     .map((item, idx) => {
-      const prod = state.productsMap.get(item.codigo);
+      const prod = item.esServicio ? null : state.productsMap.get(item.codigo);
       const stockDisp = prod ? Number(prod.stockActual) || 0 : 9999;
       const lineTotal = item.cantidad * item.precioUnitario;
       grandTotal += lineTotal;
+      const subLabel = item.esServicio
+        ? `<span class="text-amber-700 font-bold">⚡ Servicio rápido</span>`
+        : `Stock disp: <strong>${stockDisp}</strong> · ${escapeHtml(item.codigo)}`;
 
       return `
         <div class="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
           <div class="min-w-0">
             <p class="font-extrabold text-sm text-stone-900 truncate">${escapeHtml(item.nombre)}</p>
-            <p class="text-[11px] text-stone-500">Stock disp: <strong>${stockDisp}</strong> · ${escapeHtml(item.codigo)}</p>
+            <p class="text-[11px] text-stone-500">${subLabel}</p>
           </div>
           <div class="flex items-center justify-between sm:justify-end gap-2">
             <!-- Qty stepper -->
@@ -2212,10 +2463,13 @@ function openMovementModal(mode, product) {
   mermaWrap.classList.add("hidden");
   restockWrap.classList.add("hidden");
   docRefWrap.classList.remove("hidden");
+  const payWrap = document.getElementById("mov-pay-method-wrap");
+  setMovPayMethod("EFECTIVO");
 
   if (mode === "VENTA") {
     titleEl.textContent = "Registrar Venta Rápida";
     saleToggle.classList.remove("hidden");
+    payWrap.classList.remove("hidden");
     priceLabel.textContent = "Precio Venta Unit. (CLP)";
     setSaleChannel("B2C", product);
     submitBtn.className = "flex-[2] py-3 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-sm font-extrabold shadow-xs";
@@ -2223,6 +2477,7 @@ function openMovementModal(mode, product) {
   } else if (mode === "GASTO_INVENTARIO") {
     titleEl.textContent = "Salida como Gasto / Merma";
     mermaWrap.classList.remove("hidden");
+    payWrap.classList.add("hidden");
     priceLabel.textContent = "Costo Unit. (CLP)";
     priceInput.value = Number(product.precioCosto) || 0;
     submitBtn.className = "flex-[2] py-3 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-sm font-extrabold shadow-xs";
@@ -2230,6 +2485,7 @@ function openMovementModal(mode, product) {
   } else {
     titleEl.textContent = "Entrada de Stock (Reposición)";
     restockWrap.classList.remove("hidden");
+    payWrap.classList.remove("hidden");
     document.getElementById("mov-restock-as-expense").checked = true;
     priceLabel.textContent = "Costo Compra Unit. (CLP)";
     priceInput.value = Number(product.precioCosto) || 0;
@@ -2291,6 +2547,7 @@ async function handleMovementSubmit(e) {
 
   let tipo = mode;
   let montoTotal = qty * unitPrice;
+  let metodoPago = state.movPayMethod || "EFECTIVO";
   let clienteEmpresa = "";
   let rutCliente = "";
   let documentoRef = document.getElementById("mov-doc-ref").value.trim();
@@ -2304,11 +2561,13 @@ async function handleMovementSubmit(e) {
       documentoRef = document.getElementById("mov-b2b-factura").value.trim();
     }
   } else if (mode === "GASTO_INVENTARIO") {
+    metodoPago = "NO_APLICA";
     const motivo = document.getElementById("mov-merma-motivo").value;
     nota = nota ? `${motivo} - ${nota}` : motivo;
   } else if (mode === "ENTRADA_STOCK") {
     if (!document.getElementById("mov-restock-as-expense").checked) {
       montoTotal = 0;
+      metodoPago = "NO_APLICA";
     } else if (!nota) {
       nota = "Reposición con costo registrado";
     }
@@ -2323,6 +2582,7 @@ async function handleMovementSubmit(e) {
       tipo,
       cantidad: qty,
       montoTotal,
+      metodoPago,
       clienteEmpresa,
       rutCliente,
       documentoRef,
@@ -2349,6 +2609,7 @@ async function handleOperationalExpenseSubmit(e) {
   const descripcion = document.getElementById("op-descripcion").value.trim();
   const monto = Math.max(1, Math.round(Number(document.getElementById("op-monto").value) || 0));
   const documentoRef = document.getElementById("op-docref").value.trim();
+  const metodoPago = document.getElementById("op-metodo-pago").value || "EFECTIVO";
   const nota = document.getElementById("op-nota").value.trim();
 
   if (!descripcion || monto <= 0) {
@@ -2366,6 +2627,7 @@ async function handleOperationalExpenseSubmit(e) {
         productoNombre: `${categoria}: ${descripcion}`,
         cantidad: 1,
         montoTotal: monto,
+        metodoPago,
         documentoRef,
         nota,
       })
@@ -2574,7 +2836,7 @@ function renderFinanceChart(metrics) {
 }
 
 // =============================================================================
-// 15. CIERRE DIARIO + WHATSAPP + CSV (CON USUARIO Y CAJA)
+// 15. CIERRE DIARIO + ARQUEO DE CAJA + WHATSAPP + CSV
 // =============================================================================
 function computeDailyStats(movs) {
   let b2c = 0;
@@ -2584,15 +2846,33 @@ function computeDailyStats(movs) {
   let gastosReposicion = 0;
   let reposicionUnidades = 0;
 
+  let ventasEfectivo = 0;
+  let ventasTarjeta = 0;
+  let ventasTransferencia = 0;
+  let gastosEfectivo = 0;
+
   movs.forEach((m) => {
     const monto = Number(m.montoTotal) || 0;
-    if (m.tipo === "VENTA_B2C") b2c += monto;
-    else if (m.tipo === "VENTA_B2B") b2b += monto;
-    else if (m.tipo === "GASTO_INVENTARIO") gastosInv += monto;
-    else if (m.tipo === "GASTO_OPERATIVO") gastosOp += monto;
-    else if (m.tipo === "ENTRADA_STOCK") {
+    const pay = m.metodoPago || "EFECTIVO";
+
+    if (m.tipo === "VENTA_B2C" || m.tipo === "VENTA_B2B") {
+      if (m.tipo === "VENTA_B2C") b2c += monto;
+      else b2b += monto;
+
+      if (pay === "TARJETA") ventasTarjeta += monto;
+      else if (pay === "TRANSFERENCIA") ventasTransferencia += monto;
+      else ventasEfectivo += monto;
+    } else if (m.tipo === "GASTO_INVENTARIO") {
+      gastosInv += monto;
+    } else if (m.tipo === "GASTO_OPERATIVO") {
+      gastosOp += monto;
+      if (pay === "EFECTIVO") gastosEfectivo += monto;
+    } else if (m.tipo === "ENTRADA_STOCK") {
       reposicionUnidades += Number(m.cantidad) || 0;
-      if (monto > 0) gastosReposicion += monto;
+      if (monto > 0) {
+        gastosReposicion += monto;
+        if (pay === "EFECTIVO") gastosEfectivo += monto;
+      }
     }
   });
 
@@ -2608,8 +2888,82 @@ function computeDailyStats(movs) {
     totalGastos,
     balanceNeto: totalVendido - totalGastos,
     reposicionUnidades,
+    ventasEfectivo,
+    ventasTarjeta,
+    ventasTransferencia,
+    gastosEfectivo,
     count: movs.length,
   };
+}
+
+function renderCashReconciliation(statsOverride = null) {
+  const stats = statsOverride || computeDailyStats(state.dailyMovements);
+  document.getElementById("day-pay-efectivo").textContent = formatCLP(stats.ventasEfectivo);
+  document.getElementById("day-pay-tarjeta").textContent = formatCLP(stats.ventasTarjeta);
+  document.getElementById("day-pay-transferencia").textContent = formatCLP(stats.ventasTransferencia);
+
+  const fondo = Math.max(0, Math.round(Number(document.getElementById("arqueo-fondo-inicial")?.value) || 0));
+  const rawContado = document.getElementById("arqueo-efectivo-contado")?.value ?? "";
+  const esperado = fondo + stats.ventasEfectivo - stats.gastosEfectivo;
+
+  document.getElementById("arqueo-gastos-efectivo").textContent = formatCLP(stats.gastosEfectivo);
+  document.getElementById("arqueo-esperado").textContent = formatCLP(esperado);
+
+  const diffEl = document.getElementById("arqueo-diferencia");
+  const pill = document.getElementById("arqueo-status-pill");
+
+  if (rawContado === "") {
+    diffEl.textContent = "—";
+    diffEl.className = "text-base font-black text-stone-400";
+    pill.textContent = "Sin conteo final";
+    pill.className = "px-2.5 py-1 rounded-full text-[11px] font-extrabold bg-sand text-stone-600";
+    return;
+  }
+
+  const contado = Math.max(0, Math.round(Number(rawContado) || 0));
+  const diff = contado - esperado;
+
+  if (diff === 0) {
+    diffEl.textContent = "$0 (Exacto)";
+    diffEl.className = "text-base font-black text-teal-800";
+    pill.textContent = "✅ Caja Cuadrada";
+    pill.className = "px-2.5 py-1 rounded-full text-[11px] font-extrabold bg-teal-100 text-teal-900";
+  } else if (diff > 0) {
+    diffEl.textContent = `+${formatCLP(diff)}`;
+    diffEl.className = "text-base font-black text-amber-700";
+    pill.textContent = "⚠️ Sobrante";
+    pill.className = "px-2.5 py-1 rounded-full text-[11px] font-extrabold bg-amber-100 text-amber-900";
+  } else {
+    diffEl.textContent = `-${formatCLP(Math.abs(diff))}`;
+    diffEl.className = "text-base font-black text-rose-600";
+    pill.textContent = "❌ Faltante";
+    pill.className = "px-2.5 py-1 rounded-full text-[11px] font-extrabold bg-rose-100 text-rose-800";
+  }
+}
+
+async function handleSaveArqueo(e) {
+  e.preventDefault();
+  const fechaDia = state.selectedDate;
+  const fondoInicial = Math.max(0, Math.round(Number(document.getElementById("arqueo-fondo-inicial").value) || 0));
+  const rawContado = document.getElementById("arqueo-efectivo-contado").value;
+  const arqueoCerrado = rawContado !== "";
+  const efectivoContado = arqueoCerrado ? Math.max(0, Math.round(Number(rawContado) || 0)) : 0;
+
+  try {
+    await setDoc(doc(db, "cajas", fechaDia), {
+      fechaDia,
+      fondoInicial,
+      efectivoContado,
+      arqueoCerrado,
+      nota: "",
+      updatedBy: getCurrentUserName(),
+      updatedAt: serverTimestamp(),
+    });
+    playBeep("success");
+    showToast(`Arqueo de caja guardado para ${fechaDia}.`);
+  } catch (err) {
+    handleFirestoreError("arqueo-caja", err);
+  }
 }
 
 function renderDailySummary() {
@@ -2625,6 +2979,8 @@ function renderDailySummary() {
   netEl.className = `text-lg sm:text-xl font-black mt-0.5 ${stats.balanceNeto >= 0 ? "text-teal-800" : "text-rose-600"}`;
   document.getElementById("day-kpi-count").textContent = stats.count;
 
+  renderCashReconciliation(stats);
+
   const filterType = document.getElementById("daily-filter-type").value;
   const filtered = filterType === "ALL" ? movs : movs.filter((m) => m.tipo === filterType);
 
@@ -2637,6 +2993,11 @@ function renderDailySummary() {
   listEl.innerHTML = filtered
     .map((m) => {
       const meta = MOVEMENT_META[m.tipo] || MOVEMENT_META.VENTA_B2C;
+      const payMeta = PAYMENT_META[m.metodoPago];
+      const payBadge =
+        payMeta && payMeta.short
+          ? `<span class="px-2 py-0.5 rounded-md text-[10px] font-bold border ${payMeta.badge}">${payMeta.short}</span>`
+          : "";
       const details = [];
       if (m.clienteEmpresa) details.push(`🏢 ${escapeHtml(m.clienteEmpresa)}`);
       if (m.rutCliente) details.push(`RUT: ${escapeHtml(m.rutCliente)}`);
@@ -2654,6 +3015,7 @@ function renderDailySummary() {
             <div class="flex flex-wrap items-center gap-1.5">
               <span class="font-mono text-xs font-bold text-stone-500">${formatTimeFromTimestamp(m.fecha)}</span>
               <span class="px-2 py-0.5 rounded-md text-[10px] font-extrabold border ${meta.badge}">${meta.label}</span>
+              ${payBadge}
               ${m.usuarioNombre ? `<span class="px-2 py-0.5 rounded-md text-[10px] font-bold bg-amber-50 text-amber-900 border border-amber-200/70">👤 ${escapeHtml(m.usuarioNombre)}</span>` : ""}
               <span class="px-2 py-0.5 rounded-md text-[10px] font-bold bg-sand text-stone-700">📱 ${escapeHtml(m.dispositivoUsuario || "Caja")}</span>
             </div>
@@ -2671,6 +3033,9 @@ function renderDailySummary() {
 
 function buildDailyWhatsAppText() {
   const stats = computeDailyStats(state.dailyMovements);
+  const fondo = Math.max(0, Math.round(Number(document.getElementById("arqueo-fondo-inicial")?.value) || 0));
+  const esperadoCaja = fondo + stats.ventasEfectivo - stats.gastosEfectivo;
+
   const lines = [
     `📊 *CIERRE DIARIO - ControlPOS*`,
     `📅 Fecha: ${state.selectedDate}`,
@@ -2679,11 +3044,20 @@ function buildDailyWhatsAppText() {
     `  • Directas (B2C): ${formatCLP(stats.b2c)}`,
     `  • Empresas (B2B): ${formatCLP(stats.b2b)}`,
     ``,
+    `💳 *POR MEDIO DE PAGO:*`,
+    `  • Efectivo: ${formatCLP(stats.ventasEfectivo)}`,
+    `  • Tarjeta: ${formatCLP(stats.ventasTarjeta)}`,
+    `  • Transferencia: ${formatCLP(stats.ventasTransferencia)}`,
+    ``,
     `📉 *GASTOS Y SALIDAS:* ${formatCLP(stats.totalGastos)}`,
     `  • Mermas / Consumo: ${formatCLP(stats.gastosInv)}`,
     `  • Compras Reposición: ${formatCLP(stats.gastosReposicion)}`,
     `  • Gastos Operativos: ${formatCLP(stats.gastosOp)}`,
     `────────────────────`,
+    `💵 *CAJA FÍSICA (BILLETES):*`,
+    `  • Fondo inicial: ${formatCLP(fondo)}`,
+    `  • Esperado en caja: *${formatCLP(esperadoCaja)}*`,
+    ``,
     `✅ *BALANCE NETO DEL DÍA:* ${formatCLP(stats.balanceNeto)}`,
     `🧾 Total operaciones: ${stats.count}`,
   ];
@@ -2745,11 +3119,12 @@ function exportDailyCSV() {
   if (state.dailyMovements.length === 0) return showToast("No hay movimientos en esta fecha.", "info");
   downloadCSV(
     `cierre_diario_${state.selectedDate}.csv`,
-    ["Fecha", "Hora", "Tipo", "CodigoProducto", "Producto_Concepto", "Cantidad", "MontoTotal_CLP", "ClienteEmpresa", "RUT", "DocumentoRef", "Nota", "Usuario", "Dispositivo"],
+    ["Fecha", "Hora", "Tipo", "MedioPago", "CodigoProducto", "Producto_Concepto", "Cantidad", "MontoTotal_CLP", "ClienteEmpresa", "RUT", "DocumentoRef", "Nota", "Usuario", "Dispositivo"],
     state.dailyMovements.map((m) => [
       m.fechaDia,
       formatTimeFromTimestamp(m.fecha),
       m.tipo,
+      m.metodoPago || "EFECTIVO",
       m.productoCodigo,
       m.productoNombre,
       m.cantidad,
@@ -3089,8 +3464,30 @@ function bindEvents() {
   });
   document.getElementById("btn-cart-b2c").addEventListener("click", () => setCartChannel("B2C"));
   document.getElementById("btn-cart-b2b").addEventListener("click", () => setCartChannel("B2B"));
+  document.querySelectorAll(".cart-pay-btn").forEach((btn) => {
+    btn.addEventListener("click", () => setCartPayMethod(btn.dataset.cartPay));
+  });
   document.getElementById("cart-cash-received").addEventListener("input", updateCartChangeCalc);
   document.getElementById("btn-checkout-cart").addEventListener("click", checkoutCart);
+
+  // Botones Rápidos de Servicios
+  document.getElementById("btn-open-servicios").addEventListener("click", () => openModal("modal-servicios"));
+  document.getElementById("btn-seed-services-modal").addEventListener("click", seedDefaultServices);
+  document.getElementById("form-add-servicio").addEventListener("submit", handleAddServicio);
+  document.getElementById("quick-services-grid").addEventListener("click", (e) => {
+    if (e.target.closest("#btn-seed-services-inline")) {
+      seedDefaultServices();
+      return;
+    }
+    const btn = e.target.closest("[data-quick-srv]");
+    if (!btn) return;
+    const srv = state.servicesList.find((s) => s.id === btn.dataset.quickSrv);
+    if (srv) addServiceToCart(srv);
+  });
+  document.getElementById("servicios-manage-list").addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-del-srv]");
+    if (btn) deleteServicio(btn.dataset.delSrv);
+  });
 
   document.getElementById("cart-items-list").addEventListener("click", (e) => {
     const dec = e.target.closest("[data-cart-dec]");
@@ -3105,12 +3502,17 @@ function bindEvents() {
     } else if (inc) {
       const idx = Number(inc.dataset.cartInc);
       const item = state.cart[idx];
-      const maxStock = Number(state.productsMap.get(item.codigo)?.stockActual) || 9999;
-      if (item.cantidad + 1 > maxStock) {
-        showToast(`Stock máximo alcanzado (${maxStock} u.).`, "warning");
-      } else {
+      if (item.esServicio) {
         item.cantidad++;
         renderCart();
+      } else {
+        const maxStock = Number(state.productsMap.get(item.codigo)?.stockActual) || 9999;
+        if (item.cantidad + 1 > maxStock) {
+          showToast(`Stock máximo alcanzado (${maxStock} u.).`, "warning");
+        } else {
+          item.cantidad++;
+          renderCart();
+        }
       }
     } else if (del) {
       state.cart.splice(Number(del.dataset.cartDel), 1);
@@ -3203,6 +3605,9 @@ function bindEvents() {
   // Form Movimiento Individual
   document.getElementById("btn-sale-b2c").addEventListener("click", () => setSaleChannel("B2C"));
   document.getElementById("btn-sale-b2b").addEventListener("click", () => setSaleChannel("B2B"));
+  document.querySelectorAll(".mov-pay-btn").forEach((btn) => {
+    btn.addEventListener("click", () => setMovPayMethod(btn.dataset.movPay));
+  });
   document.getElementById("btn-qty-minus").addEventListener("click", () => {
     const el = document.getElementById("mov-cantidad");
     el.value = Math.max(1, (Number(el.value) || 1) - 1);
@@ -3215,7 +3620,10 @@ function bindEvents() {
   });
   document.getElementById("mov-cantidad").addEventListener("input", updateMovementTotalPreview);
   document.getElementById("mov-precio-unitario").addEventListener("input", updateMovementTotalPreview);
-  document.getElementById("mov-restock-as-expense").addEventListener("change", updateMovementTotalPreview);
+  document.getElementById("mov-restock-as-expense").addEventListener("change", (e) => {
+    document.getElementById("mov-pay-method-wrap").classList.toggle("hidden", !e.target.checked);
+    updateMovementTotalPreview();
+  });
   document.getElementById("form-movimiento").addEventListener("submit", handleMovementSubmit);
 
   // Finanzas
@@ -3243,20 +3651,25 @@ function bindEvents() {
     renderFinances();
   });
 
-  // Cierre Diario
+  // Cierre Diario & Arqueo de Caja
   const dateInput = document.getElementById("daily-date-input");
   dateInput.value = state.selectedDate;
   dateInput.addEventListener("change", () => {
     if (!dateInput.value) return;
     state.selectedDate = dateInput.value;
     subscribeDailyMovements(state.selectedDate);
+    subscribeDailyCaja(state.selectedDate);
   });
   document.getElementById("btn-daily-today").addEventListener("click", () => {
     const today = getLocalDateStr();
     dateInput.value = today;
     state.selectedDate = today;
     subscribeDailyMovements(today);
+    subscribeDailyCaja(today);
   });
+  document.getElementById("arqueo-fondo-inicial").addEventListener("input", () => renderCashReconciliation());
+  document.getElementById("arqueo-efectivo-contado").addEventListener("input", () => renderCashReconciliation());
+  document.getElementById("form-arqueo-caja").addEventListener("submit", handleSaveArqueo);
   document.getElementById("daily-filter-type").addEventListener("change", renderDailySummary);
   document.getElementById("btn-share-daily").addEventListener("click", openShareDailyModal);
   document.getElementById("btn-export-daily-csv").addEventListener("click", exportDailyCSV);

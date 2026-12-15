@@ -1,7 +1,7 @@
 rules_version = '2';
 
 // ===============================================================
-// Assumed Data Model - ControlPOS & Inventario (Barras + QR) v2
+// Assumed Data Model - ControlPOS & Inventario (Barras + QR) v5
 // ===============================================================
 //
 // This security rules file assumes the following Cloud Firestore structures:
@@ -38,17 +38,38 @@ rules_version = '2';
 //   - precioVentaB2B: int (required, 0..1000000000) - Wholesale B2B unit price in CLP
 //   - updatedAt: timestamp (required, must equal request.time on create & update)
 //
+// Collection: servicios (Customizable 1-Tap Quick Service Buttons)
+// Document ID: {servicioId} (custom slug or auto-generated Firestore ID)
+// Fields (all 5 required, strict schema):
+//   - emoji: string (required, 1..16 chars) - Display icon (headroom for multi-codepoint emojis)
+//   - nombre: string (required, 1..60 chars) - Service label (e.g. 'Fotocopia B/N')
+//   - precio: int (required, 0..1000000000) - Unit price in CLP
+//   - orden: int (required, 0..10000) - Display sort order
+//   - updatedAt: timestamp (required, must equal request.time on create & update)
+//
+// Collection: cajas (Daily Physical Cash Drawer Reconciliation)
+// Document ID: {fechaDia} (YYYY-MM-DD local date key)
+// Fields (all 7 required, strict schema):
+//   - fechaDia: string (required, immutable, YYYY-MM-DD, must equal {fechaDia})
+//   - fondoInicial: int (required, 0..1000000000) - Opening cash float in CLP
+//   - efectivoContado: int (required, 0..1000000000) - Physical cash counted at close in CLP
+//   - arqueoCerrado: bool (required) - Whether physical closing count was submitted
+//   - nota: string (required, 0..200 chars) - Optional reconciliation observation
+//   - updatedBy: string (required, 1..60 chars) - Staff display name who saved the count
+//   - updatedAt: timestamp (required, must equal request.time on create & update)
+//
 // Collection: movimientos (IMMUTABLE AUDIT LOG - append-only)
 // Document ID: {movimientoId} (auto-generated Firestore ID)
-// Fields (all 15 required, strict schema):
+// Fields (all 16 required, strict schema):
 //   - fecha: timestamp (required, must equal request.time) - Server-authoritative timestamp
 //   - fechaDia: string (required, YYYY-MM-DD) - Local date key for daily close queries
 //   - mesAnio: string (required, YYYY-MM, must match fechaDia[0:7]) - Month key for finance queries
 //   - tipo: string (required, enum: 'VENTA_B2C' | 'VENTA_B2B' | 'GASTO_INVENTARIO' | 'GASTO_OPERATIVO' | 'ENTRADA_STOCK')
-//   - productoCodigo: string (required, 0..100 chars; '' allowed for GASTO_OPERATIVO, 1..100 for stock ops)
-//   - productoNombre: string (required, 1..200 chars) - Product name or operational expense concept
+//   - productoCodigo: string (required, 0..100 chars; '' allowed for GASTO_OPERATIVO, 1..100 for stock & SRV-* ops)
+//   - productoNombre: string (required, 1..200 chars) - Product/service name or operational expense concept
 //   - cantidad: int (required, 1..1000000) - Units moved (1 for operational expenses)
 //   - montoTotal: int (required, 0..10000000000) - Total amount in CLP (0 allowed for no-cost restocks)
+//   - metodoPago: string (required, enum: 'EFECTIVO' | 'TARJETA' | 'TRANSFERENCIA' | 'NO_APLICA')
 //   - clienteEmpresa: string (required, 0..120 chars) - Optional B2B company name ('' when unused)
 //   - rutCliente: string (required, 0..20 chars) - Optional B2B tax ID / RUT ('' when unused)
 //   - documentoRef: string (required, 0..40 chars) - Optional receipt / invoice number ('' when unused)
@@ -60,10 +81,10 @@ rules_version = '2';
 // Access Model:
 //   - Default deny on all paths.
 //   - First authenticated user claims `config/sistema` + `usuarios/{uid}` (`rol: 'ADMIN'`) atomically once.
-//   - Only active registered staff (`usuarios/{uid}.activo == true`) can operate `productos` and `movimientos`.
+//   - Only active registered staff (`usuarios/{uid}.activo == true`) can operate POS collections.
 //     Unregistered accounts (e.g., external self-signups) and paused accounts (`activo == false`) are blocked.
 //   - Only active ADMINs can list `usuarios`, create new team members, and edit other users' roles/status.
-//   - `config/sistema` and `movimientos` are strictly immutable (no updates or deletes).
+//   - `config/sistema` and `movimientos` are strictly immutable (no updates or deletes); `cajas` cannot be deleted.
 //
 // ===============================================================
 
@@ -257,6 +278,52 @@ service cloud.firestore {
         data.updatedAt == request.time;
     }
 
+    // Full schema validator for `servicios/{servicioId}` (1-tap quick services).
+    function isValidServicio(data) {
+      let allowedFields = [
+        'emoji',
+        'nombre',
+        'precio',
+        'orden',
+        'updatedAt'
+      ];
+
+      return hasOnlyAllowedFields(data, allowedFields) &&
+        hasRequiredFields(data, allowedFields) &&
+        isValidString(data.emoji, 1, 16) &&
+        isValidString(data.nombre, 1, 60) &&
+        isValidInt(data.precio, 0, 1000000000) &&
+        isValidInt(data.orden, 0, 10000) &&
+        data.updatedAt is timestamp &&
+        data.updatedAt == request.time;
+    }
+
+    // Full schema validator for `cajas/{fechaDia}` (daily cash drawer reconciliation).
+    function isValidCaja(data, docId) {
+      let allowedFields = [
+        'fechaDia',
+        'fondoInicial',
+        'efectivoContado',
+        'arqueoCerrado',
+        'nota',
+        'updatedBy',
+        'updatedAt'
+      ];
+
+      return hasOnlyAllowedFields(data, allowedFields) &&
+        hasRequiredFields(data, allowedFields) &&
+        isValidDateKey(docId) &&
+        isValidDateKey(data.fechaDia) &&
+        data.fechaDia == docId &&
+        isValidInt(data.fondoInicial, 0, 1000000000) &&
+        isValidInt(data.efectivoContado, 0, 1000000000) &&
+        data.arqueoCerrado is bool &&
+        isValidString(data.nota, 0, 200) &&
+        isValidString(data.updatedBy, 1, 60) &&
+        data.updatedAt is timestamp &&
+        data.updatedAt == request.time;
+    }
+
     // Full schema and business-logic validator for `movimientos/{movimientoId}`.
     function isValidMovimiento(data) {
       let allowedFields = [
@@ -268,6 +335,7 @@ service cloud.firestore {
         'productoNombre',
         'cantidad',
         'montoTotal',
+        'metodoPago',
         'clienteEmpresa',
         'rutCliente',
         'documentoRef',
@@ -283,6 +351,12 @@ service cloud.firestore {
         'GASTO_OPERATIVO',
         'ENTRADA_STOCK'
       ];
+      let validPaymentMethods = [
+        'EFECTIVO',
+        'TARJETA',
+        'TRANSFERENCIA',
+        'NO_APLICA'
+      ];
 
       return hasOnlyAllowedFields(data, allowedFields) &&
         hasRequiredFields(data, allowedFields) &&
@@ -297,6 +371,7 @@ service cloud.firestore {
         isValidString(data.productoNombre, 1, 200) &&
         isValidInt(data.cantidad, 1, 1000000) &&
         isValidInt(data.montoTotal, 0, 10000000000) &&
+        data.metodoPago is string && data.metodoPago in validPaymentMethods &&
         isValidString(data.clienteEmpresa, 0, 120) &&
         isValidString(data.rutCliente, 0, 20) &&
         isValidString(data.documentoRef, 0, 40) &&
@@ -391,13 +466,33 @@ service cloud.firestore {
       allow delete: if isActiveStaff();
     }
 
+    // Customizable Quick 1-Tap Service Buttons (synced across devices)
+    match /servicios/{servicioId} {
+      allow read: if isActiveStaff();
+      allow create: if isActiveStaff() && isValidServicio(request.resource.data);
+      allow update: if isActiveStaff() && isValidServicio(request.resource.data);
+      allow delete: if isActiveStaff();
+    }
+
+    // Daily Physical Cash Drawer Reconciliation (Opening Float & Closing Count)
+    match /cajas/{fechaDia} {
+      allow read: if isActiveStaff();
+      allow create: if isActiveStaff() && isValidCaja(request.resource.data, fechaDia);
+      allow update: if isActiveStaff() &&
+        areImmutableFieldsUnchanged(['fechaDia']) &&
+        isValidCaja(request.resource.data, fechaDia);
+
+      // Preserve daily cash drawer audit history (no deletions allowed).
+      allow delete: if false;
+    }
+
     // Immutable Financial & Inventory Audit Log
     match /movimientos/{movimientoId} {
       // Active store staff can query by `mesAnio` or `fechaDia`.
       allow read: if isActiveStaff();
 
-      // Append-only creation with strict 15-field schema, server timestamp,
-      // date-key coherence, and verified actor UID (`usuarioUid == request.auth.uid`).
+      // Append-only creation with strict 16-field schema, server timestamp,
+      // payment method enum, date-key coherence, and verified actor UID (`usuarioUid == request.auth.uid`).
       allow create: if isActiveStaff() &&
         isValidMovimiento(request.resource.data);
 
