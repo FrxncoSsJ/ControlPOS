@@ -238,18 +238,52 @@
             <!-- Diagnostic / Error Banner for Camera -->
             <div id="scanner-error-banner" class="hidden p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-semibold"></div>
 
-            <!-- Camera Viewport -->
-            <div id="scanner-viewport-wrapper" class="hidden relative rounded-2xl overflow-hidden bg-pine-950 border border-pine-800">
-              <div id="scanner-reader" class="w-full min-h-[240px]"></div>
-              <div class="pointer-events-none absolute inset-x-6 top-1/2 -translate-y-1/2 flex flex-col items-center">
-                <div class="w-full max-w-[300px] h-0.5 bg-amber-400 shadow-[0_0_10px_#F59E0B] scan-laser rounded-full"></div>
+            <!-- Camera Viewport (HD Direct Video + Zoom Controls) -->
+            <div id="scanner-viewport-wrapper" class="hidden space-y-2.5">
+              <div id="scanner-frame-box" class="relative rounded-2xl overflow-hidden bg-pine-950 border-2 border-pine-800 transition-colors duration-150">
+                <div class="relative w-full aspect-[4/3] sm:aspect-[16/10] max-h-[340px] overflow-hidden bg-black flex items-center justify-center">
+                  <video id="scanner-video" autoplay playsinline muted class="w-full h-full object-cover transition-transform duration-150"></video>
+
+                  <!-- Targeting Reticle Overlay (Wide horizontal band for 1D barcodes + QR) -->
+                  <div class="pointer-events-none absolute inset-0 flex items-center justify-center p-4">
+                    <div id="scanner-reticle" class="relative w-[88%] max-w-[340px] h-[54%] max-h-[175px] rounded-xl border-2 border-amber-400/90 shadow-[0_0_0_9999px_rgba(11,39,35,0.45)] transition-colors duration-150">
+                      <div class="absolute inset-x-3 top-1/2 -translate-y-1/2 h-0.5 bg-amber-400 shadow-[0_0_10px_#F59E0B] scan-laser rounded-full"></div>
+                    </div>
+                  </div>
+
+                  <!-- Live Engine & Zoom Status Pill -->
+                  <div class="pointer-events-none absolute top-2.5 left-2.5 flex items-center gap-1.5">
+                    <span id="scanner-engine-pill" class="px-2 py-0.5 rounded-full bg-pine-950/80 backdrop-blur-xs text-amber-300 text-[10px] font-extrabold tracking-wide">⚡ Turbo HD</span>
+                    <span id="scanner-zoom-badge" class="px-2 py-0.5 rounded-full bg-pine-950/80 backdrop-blur-xs text-paper text-[10px] font-bold">1.0x</span>
+                  </div>
+
+                  <!-- Bottom hint -->
+                  <div class="absolute bottom-2 inset-x-0 text-center pointer-events-none">
+                    <span class="inline-block bg-pine-950/80 backdrop-blur-xs text-paper text-[11px] font-semibold px-3 py-1 rounded-full">
+                      Usa Zoom 2x si el código es pequeño o está lejos
+                    </span>
+                  </div>
+                </div>
               </div>
-              <div class="absolute bottom-2.5 inset-x-0 text-center pointer-events-none">
-                <span class="inline-block bg-pine-950/80 backdrop-blur-sm text-paper text-[11px] font-semibold px-3 py-1 rounded-full">
-                  Mantén el código a 12-18 cm con buena luz
-                </span>
+
+              <!-- Zoom Controls Bar (1x / 1.5x / 2x / 3x + Smooth Slider) -->
+              <div class="p-2.5 rounded-2xl bg-sand/80 border border-stone-200 flex flex-col sm:flex-row sm:items-center gap-2">
+                <div class="flex items-center gap-2 flex-1">
+                  <span class="text-xs font-extrabold text-stone-700 shrink-0">🔍 Zoom</span>
+                  <input id="scanner-zoom-slider" type="range" min="1" max="4" step="0.1" value="1"
+                    class="flex-1 accent-teal-700 h-2 bg-stone-300 rounded-lg cursor-pointer" />
+                  <span id="scanner-zoom-label" class="text-xs font-black text-teal-900 w-9 text-right">1.0x</span>
+                </div>
+                <div class="flex items-center justify-end gap-1 shrink-0">
+                  <button type="button" data-zoom-preset="1" class="zoom-preset-btn px-2.5 py-1 rounded-lg bg-teal-700 text-white text-[11px] font-extrabold">1x</button>
+                  <button type="button" data-zoom-preset="1.5" class="zoom-preset-btn px-2.5 py-1 rounded-lg bg-white border border-stone-300 text-stone-700 text-[11px] font-bold hover:bg-stone-100">1.5x</button>
+                  <button type="button" data-zoom-preset="2" class="zoom-preset-btn px-2.5 py-1 rounded-lg bg-white border border-stone-300 text-stone-700 text-[11px] font-bold hover:bg-stone-100">2x</button>
+                  <button type="button" data-zoom-preset="3" class="zoom-preset-btn px-2.5 py-1 rounded-lg bg-white border border-stone-300 text-stone-700 text-[11px] font-bold hover:bg-stone-100">3x</button>
+                </div>
               </div>
             </div>
+            <!-- Hidden container only for optional html5-qrcode photo fallback -->
+            <div id="scanner-reader-fallback" class="hidden"></div>
 
             <!-- Main Scanner Buttons (Live Camera + Photo Fallback) -->
             <div class="flex gap-2">

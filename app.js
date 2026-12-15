@@ -109,11 +109,19 @@ const state = {
   chartMode: "daily",
   financeChart: null,
 
-  // Estado del escáner
-  html5QrCode: null,
+  // Estado del escáner Turbo HD (BarcodeDetector Nativo / ZXing-C++ WASM + Zoom)
+  barcodeDetector: null,
+  barcodeEngineLabel: "",
+  mediaStream: null,
+  videoTrack: null,
+  scanLoopTimer: null,
+  scanCanvas: null,
   scannerRunning: false,
   availableCameras: [],
   currentCameraIndex: 0,
+  currentZoom: Number(localStorage.getItem("controlpos_zoom")) || 1,
+  digitalZoomScale: 1,
+  hwZoomRange: null, // { min, max, step }
   torchOn: false,
   lastScanCode: "",
   lastScanTime: 0,
@@ -1220,20 +1228,19 @@ function renderCart() {
 }
 
 // =============================================================================
-// 9. LECTOR DUAL (BARRAS COMERCIALES + QR) CON html5-qrcode
+// 9. LECTOR DUAL TURBO HD (BARRAS + QR) — NATIVO / ZXing-C++ WASM + ZOOM REAL
 // =============================================================================
-function getSupportedFormats() {
-  if (typeof Html5QrcodeSupportedFormats === "undefined") return undefined;
-  return [
-    Html5QrcodeSupportedFormats.EAN_13,
-    Html5QrcodeSupportedFormats.EAN_8,
-    Html5QrcodeSupportedFormats.UPC_A,
-    Html5QrcodeSupportedFormats.UPC_E,
-    Html5QrcodeSupportedFormats.CODE_128,
-    Html5QrcodeSupportedFormats.CODE_39,
-    Html5QrcodeSupportedFormats.QR_CODE,
-  ];
-}
+const FAST_BARCODE_FORMATS = [
+  "ean_13",
+  "ean_8",
+  "upc_a",
+  "upc_e",
+  "code_128",
+  "code_39",
+  "itf",
+  "codabar",
+  "qr_code",
+];
 
 function showScannerError(msg = "") {
   const banner = document.getElementById("scanner-error-banner");
@@ -1246,26 +1253,51 @@ function showScannerError(msg = "") {
   }
 }
 
-function createScannerInstance() {
-  return new Html5Qrcode("scanner-reader", {
-    formatsToSupport: getSupportedFormats(),
-    useBarCodeDetectorIfSupported: true,
-    verbose: false,
-  });
+async function getFastBarcodeDetector() {
+  if (state.barcodeDetector) return state.barcodeDetector;
+
+  // 1) Motor nativo del navegador (Android Chrome / macOS Chrome: acelerado por hardware)
+  if ("BarcodeDetector" in window) {
+    try {
+      const supported = await window.BarcodeDetector.getSupportedFormats();
+      if (supported.includes("ean_13") && supported.includes("qr_code")) {
+        const formats = FAST_BARCODE_FORMATS.filter((f) => supported.includes(f));
+        state.barcodeDetector = new window.BarcodeDetector({ formats });
+        state.barcodeEngineLabel = "⚡ HD Nativo";
+        return state.barcodeDetector;
+      }
+    } catch (_) {}
+  }
+
+  // 2) Motor universal ZXing-C++ WebAssembly (iPhone Safari, Windows Chrome/Edge, Firefox)
+  try {
+    const mod = await import("https://cdn.jsdelivr.net/npm/barcode-detector/+esm");
+    const DetectorClass = mod.BarcodeDetector || mod.default;
+    const supported = await DetectorClass.getSupportedFormats();
+    const formats = FAST_BARCODE_FORMATS.filter((f) => supported.includes(f));
+    state.barcodeDetector = new DetectorClass({
+      formats: formats.length > 0 ? formats : ["ean_13", "ean_8", "upc_a", "code_128", "qr_code"],
+    });
+    state.barcodeEngineLabel = "⚡ HD WASM";
+    return state.barcodeDetector;
+  } catch (err) {
+    console.warn("No se pudo cargar barcode-detector WASM:", err);
+    return null;
+  }
 }
 
 function pickBestCameraIndex(cameras) {
   if (!Array.isArray(cameras) || cameras.length === 0) return 0;
-  // Priorizar cámara trasera principal en teléfonos (evitando ultra-gran angular si hay otra)
-  const backIdx = cameras.findIndex((c) => {
+  // Priorizar cámara trasera principal en celulares (evitando ultra-wide o macro que confunden)
+  const mainBack = cameras.findIndex((c) => {
     const lbl = (c.label || "").toLowerCase();
     return (
       (lbl.includes("back") || lbl.includes("rear") || lbl.includes("trasera") || lbl.includes("environment")) &&
-      !lbl.includes("wide") &&
-      !lbl.includes("ultra")
+      !lbl.includes("ultra") &&
+      !lbl.includes("wide")
     );
   });
-  if (backIdx !== -1) return backIdx;
+  if (mainBack !== -1) return mainBack;
 
   const anyBack = cameras.findIndex((c) => {
     const lbl = (c.label || "").toLowerCase();
@@ -1273,133 +1305,256 @@ function pickBestCameraIndex(cameras) {
   });
   if (anyBack !== -1) return anyBack;
 
-  // En móviles sin etiquetas aún, suele ser la última cámara; en PC con 1 cámara es 0
   return cameras.length > 1 ? cameras.length - 1 : 0;
 }
 
-async function startScanner(explicitCameraId = null) {
-  if (typeof Html5Qrcode === "undefined") {
-    showScannerError("La librería del escáner no alcanzó a cargar. Recarga la página con internet.");
-    showToast("Librería del escáner aún cargando. Reintenta.", "warning");
-    return;
+function updateZoomControlsUI(zoomVal) {
+  const rounded = Number(zoomVal).toFixed(1);
+  const slider = document.getElementById("scanner-zoom-slider");
+  const label = document.getElementById("scanner-zoom-label");
+  const badge = document.getElementById("scanner-zoom-badge");
+
+  if (slider) slider.value = String(zoomVal);
+  if (label) label.textContent = `${rounded}x`;
+  if (badge) badge.textContent = `${rounded}x`;
+
+  document.querySelectorAll(".zoom-preset-btn").forEach((b) => {
+    const isMatch = Math.abs(Number(b.dataset.zoomPreset) - zoomVal) < 0.08;
+    b.className = isMatch
+      ? "zoom-preset-btn px-2.5 py-1 rounded-lg bg-teal-700 text-white text-[11px] font-extrabold"
+      : "zoom-preset-btn px-2.5 py-1 rounded-lg bg-white border border-stone-300 text-stone-700 text-[11px] font-bold hover:bg-stone-100";
+  });
+}
+
+async function applyScannerZoom(rawZoom) {
+  const slider = document.getElementById("scanner-zoom-slider");
+  const maxAllowed = Number(slider?.max) || 4;
+  const target = Math.min(Math.max(Number(rawZoom) || 1, 1), maxAllowed);
+
+  state.currentZoom = target;
+  localStorage.setItem("controlpos_zoom", String(target));
+  updateZoomControlsUI(target);
+
+  const video = document.getElementById("scanner-video");
+  let digitalScale = target;
+
+  // Si el lente soporta zoom óptico/sensor real, úsalo primero para máxima nitidez
+  if (state.videoTrack && state.hwZoomRange) {
+    const hwVal = Math.min(Math.max(target, state.hwZoomRange.min), state.hwZoomRange.max);
+    try {
+      await state.videoTrack.applyConstraints({ advanced: [{ zoom: hwVal }] });
+      digitalScale = target > hwVal ? target / hwVal : 1;
+    } catch (_) {
+      digitalScale = target;
+    }
   }
 
+  state.digitalZoomScale = digitalScale;
+  if (video) {
+    video.style.transform = digitalScale > 1.02 ? `scale(${digitalScale.toFixed(2)})` : "scale(1)";
+  }
+}
+
+function flashScanSuccess() {
+  const reticle = document.getElementById("scanner-reticle");
+  const frame = document.getElementById("scanner-frame-box");
+  if (!reticle || !frame) return;
+  reticle.classList.remove("border-amber-400/90");
+  reticle.classList.add("border-emerald-400", "bg-emerald-400/15");
+  frame.classList.remove("border-pine-800");
+  frame.classList.add("border-emerald-400");
+  setTimeout(() => {
+    reticle.classList.add("border-amber-400/90");
+    reticle.classList.remove("border-emerald-400", "bg-emerald-400/15");
+    frame.classList.add("border-pine-800");
+    frame.classList.remove("border-emerald-400");
+  }, 260);
+}
+
+async function startScanner(explicitDeviceId = null) {
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
     showScannerError(
-      "Este navegador no permite acceso a la cámara aquí. Asegúrate de abrir la app por HTTPS (ej. GitHub Pages) en Chrome o Safari."
+      "Este navegador no permite abrir la cámara aquí. Abre la app por HTTPS en Chrome o Safari, o usa el botón '📷 Foto'."
     );
     return;
   }
 
   showScannerError("");
   const wrapper = document.getElementById("scanner-viewport-wrapper");
+  const video = document.getElementById("scanner-video");
   const btn = document.getElementById("btn-toggle-scanner");
   const label = document.getElementById("btn-scanner-label");
   const switchBtn = document.getElementById("btn-switch-camera");
+  const enginePill = document.getElementById("scanner-engine-pill");
 
-  wrapper.classList.remove("hidden");
   btn.disabled = true;
-  label.textContent = "Iniciando cámara...";
+  label.textContent = "Iniciando escáner HD...";
 
   try {
-    // Limpiar instancia previa si existía para evitar estados corruptos
-    if (state.html5QrCode) {
-      try {
-        if (state.scannerRunning) await state.html5QrCode.stop();
-        state.html5QrCode.clear();
-      } catch (_) {}
-    }
-    state.html5QrCode = createScannerInstance();
+    // Detener stream previo si estaba corriendo
+    await stopScanner(true);
 
-    // Detectar cámaras disponibles (funciona en Android, iOS y webcams de PC)
-    let cameraTarget = explicitCameraId;
-    if (!cameraTarget) {
-      try {
-        const cameras = await Html5Qrcode.getCameras();
-        if (cameras && cameras.length > 0) {
-          state.availableCameras = cameras;
-          if (state.currentCameraIndex >= cameras.length) {
-            state.currentCameraIndex = pickBestCameraIndex(cameras);
-          } else if (state.currentCameraIndex === 0 && cameras.length > 1) {
-            state.currentCameraIndex = pickBestCameraIndex(cameras);
-          }
-          cameraTarget = cameras[state.currentCameraIndex].id;
+    // 1) Preparar motor de decodificación rápido (Nativo o ZXing-C++ WASM)
+    const detector = await getFastBarcodeDetector();
+    if (!detector) {
+      throw new Error("No se pudo cargar el motor lector de códigos. Verifica tu conexión a internet.");
+    }
+    if (enginePill) enginePill.textContent = state.barcodeEngineLabel || "⚡ HD";
+
+    // 2) Solicitar video Full HD (1920x1080 -> 1280x720) para que las barras finas EAN-13 sean nítidas
+    const videoConstraints = explicitDeviceId
+      ? { deviceId: { exact: explicitDeviceId }, width: { ideal: 1920 }, height: { ideal: 1080 } }
+      : { facingMode: { ideal: "environment" }, width: { ideal: 1920 }, height: { ideal: 1080 } };
+
+    let stream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ video: videoConstraints, audio: false });
+    } catch (_) {
+      // Fallback universal para cualquier webcam o celular antiguo
+      stream = await navigator.mediaDevices.getUserMedia({
+        video: explicitDeviceId ? { deviceId: { exact: explicitDeviceId } } : true,
+        audio: false,
+      });
+    }
+
+    state.mediaStream = stream;
+    state.videoTrack = stream.getVideoTracks()[0] || null;
+    video.srcObject = stream;
+    await video.play();
+
+    // 3) Enumerar cámaras reales ahora que tenemos permiso (para botón "🔄 Lente")
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const cams = devices.filter((d) => d.kind === "videoinput");
+      state.availableCameras = cams;
+      const activeId = state.videoTrack?.getSettings?.()?.deviceId;
+      if (activeId) {
+        const activeIdx = cams.findIndex((c) => c.deviceId === activeId);
+        if (activeIdx !== -1) state.currentCameraIndex = activeIdx;
+      }
+      // Si es el primer arranque sin explicitDeviceId y eligió un lente ultra-wide, cambiar al principal
+      if (!explicitDeviceId && cams.length > 1) {
+        const bestIdx = pickBestCameraIndex(cams);
+        if (bestIdx !== state.currentCameraIndex && (cams[state.currentCameraIndex]?.label || "").toLowerCase().includes("wide")) {
+          state.currentCameraIndex = bestIdx;
+          return await startScanner(cams[bestIdx].deviceId);
         }
-      } catch (_) {
-        // Si getCameras falla antes del permiso, usamos facingMode flexible
       }
+    } catch (_) {}
+
+    // 4) Capacidades de enfoque continuo, zoom hardware y linterna
+    state.hwZoomRange = null;
+    const slider = document.getElementById("scanner-zoom-slider");
+    try {
+      const caps = state.videoTrack?.getCapabilities?.();
+      if (caps?.focusMode && Array.isArray(caps.focusMode) && caps.focusMode.includes("continuous")) {
+        await state.videoTrack.applyConstraints({ advanced: [{ focusMode: "continuous" }] });
+      }
+      if (caps?.zoom && typeof caps.zoom.max === "number" && caps.zoom.max > caps.zoom.min) {
+        state.hwZoomRange = {
+          min: caps.zoom.min || 1,
+          max: Math.min(caps.zoom.max, 6),
+          step: caps.zoom.step || 0.1,
+        };
+        if (slider) slider.max = String(Math.max(4, Math.min(Math.round(caps.zoom.max), 6)));
+      } else if (slider) {
+        slider.max = "4";
+      }
+    } catch (_) {
+      if (slider) slider.max = "4";
     }
 
-    // Recuadro ancho optimizado para códigos de barras lineales (EAN-13, CODE-128) y QR
-    const qrboxFunction = (viewfinderWidth, viewfinderHeight) => {
-      const w = Math.max(200, Math.min(Math.floor(viewfinderWidth * 0.85), 340));
-      const h = Math.max(110, Math.min(Math.floor(viewfinderHeight * 0.52), 180));
-      return { width: w, height: h };
-    };
-
-    const scanConfig = {
-      fps: 15,
-      qrbox: qrboxFunction,
-      disableFlip: false,
-    };
-
-    if (cameraTarget) {
-      await state.html5QrCode.start(cameraTarget, scanConfig, onCodeScanned, () => {});
-    } else {
-      try {
-        await state.html5QrCode.start({ facingMode: "environment" }, scanConfig, onCodeScanned, () => {});
-      } catch (_) {
-        // Último fallback universal (ej. webcam frontal de PC/notebook)
-        await state.html5QrCode.start({ facingMode: "user" }, scanConfig, onCodeScanned, () => {});
-      }
-      // Refrescar lista de cámaras una vez concedido el permiso
-      try {
-        const cams = await Html5Qrcode.getCameras();
-        if (cams && cams.length > 0) state.availableCameras = cams;
-      } catch (_) {}
-    }
-
+    // Mostrar visor y controles
+    wrapper.classList.remove("hidden");
     state.scannerRunning = true;
     btn.classList.remove("bg-teal-700", "hover:bg-teal-800");
     btn.classList.add("bg-rose-600", "hover:bg-rose-700");
     label.textContent = "Detener Cámara";
     switchBtn.classList.toggle("hidden", state.availableCameras.length <= 1);
-
-    // Aplicar enfoque continuo de forma segura después de iniciar (sin romper Safari/PC)
-    try {
-      const caps = state.html5QrCode.getRunningTrackCapabilities?.();
-      if (caps?.focusMode && Array.isArray(caps.focusMode) && caps.focusMode.includes("continuous")) {
-        await state.html5QrCode.applyVideoConstraints({ advanced: [{ focusMode: "continuous" }] });
-      }
-    } catch (_) {}
-
     checkTorchCapability();
+
+    // Aplicar último nivel de Zoom preferido
+    await applyScannerZoom(state.currentZoom);
+
+    // 5) Iniciar bucle de escaneo ultra rápido (~15 fps sin acumulación)
+    runScanLoop();
   } catch (err) {
     console.error("Error cámara:", err);
-    state.scannerRunning = false;
-    wrapper.classList.add("hidden");
-    switchBtn.classList.add("hidden");
-    label.textContent = "Escanear Código (Barras / QR)";
+    await stopScanner(false);
 
     const msg = String(err?.message || err || "");
     if (msg.toLowerCase().includes("permission") || msg.toLowerCase().includes("notallowed")) {
       showScannerError(
-        "Permiso de cámara denegado. Toca el ícono de candado/configuración en la barra del navegador → Permitir Cámara, o usa el botón '📷 Foto'."
+        "Permiso de cámara bloqueado. Toca el candado en la barra de direcciones → Cámara → Permitir, o usa el botón '📷 Foto'."
       );
-    } else if (msg.toLowerCase().includes("notfound") || msg.toLowerCase().includes("no camera")) {
-      showScannerError(
-        "No se detectó cámara en este equipo. Puedes usar el botón '📷 Foto', escribir el código o usar una pistola USB/Bluetooth."
-      );
+    } else if (msg.toLowerCase().includes("notfound") || msg.toLowerCase().includes("requested device not found")) {
+      showScannerError("No se encontró cámara en este equipo. Usa '📷 Foto', ingreso manual o pistola USB/Bluetooth.");
     } else if (msg.toLowerCase().includes("notreadable") || msg.toLowerCase().includes("in use")) {
-      showScannerError("La cámara está siendo usada por otra aplicación. Ciérrala e intenta nuevamente.");
+      showScannerError("La cámara está ocupada por otra app. Ciérrala y vuelve a intentar.");
     } else {
-      showScannerError(
-        `No se pudo iniciar la cámara en vivo (${msg || "error desconocido"}). Prueba el botón '📷 Foto' o cambia de lente.`
-      );
+      showScannerError(`No se pudo iniciar la cámara (${msg || "error"}). Prueba el botón '📷 Foto'.`);
     }
-    showToast("No se pudo abrir la cámara en vivo. Puedes usar '📷 Foto'.", "error");
+    showToast("No se pudo abrir la cámara. Prueba '📷 Foto'.", "error");
   } finally {
     btn.disabled = false;
+  }
+}
+
+async function runScanLoop() {
+  if (!state.scannerRunning) return;
+
+  const video = document.getElementById("scanner-video");
+  const detector = state.barcodeDetector;
+
+  if (video && detector && video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0) {
+    try {
+      let source = video;
+
+      // Cuando hay zoom digital (>1x) o para enfocar mejor la banda central HD, recortar en canvas manteniendo alta resolución
+      if (state.digitalZoomScale > 1.02) {
+        if (!state.scanCanvas) state.scanCanvas = document.createElement("canvas");
+        const vw = video.videoWidth;
+        const vh = video.videoHeight;
+        const cropW = Math.floor(vw / state.digitalZoomScale);
+        const cropH = Math.floor(vh / state.digitalZoomScale);
+        const sx = Math.floor((vw - cropW) / 2);
+        const sy = Math.floor((vh - cropH) / 2);
+
+        const targetW = Math.min(cropW, 1280);
+        const targetH = Math.max(1, Math.round((cropH / cropW) * targetW));
+        state.scanCanvas.width = targetW;
+        state.scanCanvas.height = targetH;
+        const ctx = state.scanCanvas.getContext("2d", { willReadFrequently: true });
+        ctx.drawImage(video, sx, sy, cropW, cropH, 0, 0, targetW, targetH);
+        source = state.scanCanvas;
+      }
+
+      let barcodes = [];
+      try {
+        barcodes = await detector.detect(source);
+      } catch (_) {
+        // Fallback Safari/WebKit si detect(video) requiere canvas
+        if (source === video) {
+          if (!state.scanCanvas) state.scanCanvas = document.createElement("canvas");
+          const scale = Math.min(1, 1280 / video.videoWidth);
+          state.scanCanvas.width = Math.round(video.videoWidth * scale);
+          state.scanCanvas.height = Math.round(video.videoHeight * scale);
+          state.scanCanvas.getContext("2d", { willReadFrequently: true }).drawImage(video, 0, 0, state.scanCanvas.width, state.scanCanvas.height);
+          barcodes = await detector.detect(state.scanCanvas);
+        }
+      }
+
+      if (barcodes && barcodes.length > 0 && state.scannerRunning) {
+        const hit = barcodes[0];
+        if (hit?.rawValue) {
+          onCodeScanned(hit.rawValue, hit.format || "");
+        }
+      }
+    } catch (_) {}
+  }
+
+  if (state.scannerRunning) {
+    state.scanLoopTimer = setTimeout(runScanLoop, 65);
   }
 }
 
@@ -1407,85 +1562,128 @@ async function switchCamera() {
   if (state.availableCameras.length <= 1) return;
   state.currentCameraIndex = (state.currentCameraIndex + 1) % state.availableCameras.length;
   const nextCam = state.availableCameras[state.currentCameraIndex];
-  showToast(`Cambiando a: ${nextCam.label || `Cámara ${state.currentCameraIndex + 1}`}`, "info");
-  await startScanner(nextCam.id);
+  showToast(`Cambiando a: ${nextCam.label || `Lente ${state.currentCameraIndex + 1}`}`, "info");
+  await startScanner(nextCam.deviceId);
 }
 
 async function scanFromPhotoFile(file) {
-  if (!file || typeof Html5Qrcode === "undefined") return;
+  if (!file) return;
   showScannerError("");
   try {
-    if (state.scannerRunning) await stopScanner();
-    const photoScanner = createScannerInstance();
-    const result = await photoScanner.scanFileV2(file, false);
-    photoScanner.clear();
-    const decodedText = result?.decodedText || "";
-    const formatName = result?.result?.format?.formatName || "";
-    if (decodedText) {
-      processScannedCode(decodedText, formatName);
-    } else {
-      showToast("No se encontró un código legible en la foto.", "warning");
+    if (state.scannerRunning) await stopScanner(false);
+
+    // 1) Motor rápido Nativo / ZXing-C++ WASM sobre la imagen completa en alta resolución
+    const detector = await getFastBarcodeDetector();
+    if (detector) {
+      let imgSource;
+      if ("createImageBitmap" in window) {
+        imgSource = await createImageBitmap(file);
+      } else {
+        imgSource = await new Promise((resolve, reject) => {
+          const img = new Image();
+          img.onload = () => resolve(img);
+          img.onerror = reject;
+          img.src = URL.createObjectURL(file);
+        });
+      }
+      const hits = await detector.detect(imgSource);
+      if (imgSource?.close) imgSource.close();
+      if (hits && hits.length > 0 && hits[0].rawValue) {
+        processScannedCode(hits[0].rawValue, hits[0].format || "");
+        return;
+      }
     }
+
+    // 2) Segundo intento con html5-qrcode si está disponible
+    if (typeof Html5Qrcode !== "undefined") {
+      const fb = new Html5Qrcode("scanner-reader-fallback", { verbose: false });
+      const res = await fb.scanFileV2(file, false);
+      fb.clear();
+      if (res?.decodedText) {
+        processScannedCode(res.decodedText, res.result?.format?.formatName || "");
+        return;
+      }
+    }
+
+    playBeep("error");
+    showToast("No se detectó ningún código en la foto. Enfoca bien el código de barras.", "warning");
   } catch (err) {
     console.warn("Error leyendo foto:", err);
     playBeep("error");
-    showToast("No se pudo leer ningún código de barras/QR en esa foto. Acércalo y enfoca bien.", "warning");
+    showToast("No se pudo leer el código en esa foto. Acércalo con buena luz.", "warning");
   }
 }
 
-async function stopScanner() {
-  const wrapper = document.getElementById("scanner-viewport-wrapper");
-  const btn = document.getElementById("btn-toggle-scanner");
-  const label = document.getElementById("btn-scanner-label");
-  const torchBtn = document.getElementById("btn-torch");
-  const switchBtn = document.getElementById("btn-switch-camera");
-
-  if (state.html5QrCode && state.scannerRunning) {
-    try {
-      await state.html5QrCode.stop();
-    } catch (_) {}
+async function stopScanner(keepVisible = false) {
+  if (state.scanLoopTimer) {
+    clearTimeout(state.scanLoopTimer);
+    state.scanLoopTimer = null;
   }
   state.scannerRunning = false;
   state.torchOn = false;
-  wrapper.classList.add("hidden");
-  torchBtn.classList.add("hidden");
-  switchBtn.classList.add("hidden");
-  btn.classList.remove("bg-rose-600", "hover:bg-rose-700");
-  btn.classList.add("bg-teal-700", "hover:bg-teal-800");
-  label.textContent = "Escanear Código (Barras / QR)";
+
+  if (state.mediaStream) {
+    state.mediaStream.getTracks().forEach((t) => {
+      try { t.stop(); } catch (_) {}
+    });
+    state.mediaStream = null;
+  }
+  state.videoTrack = null;
+
+  const video = document.getElementById("scanner-video");
+  if (video) {
+    video.srcObject = null;
+    video.style.transform = "scale(1)";
+  }
+
+  if (!keepVisible) {
+    document.getElementById("scanner-viewport-wrapper")?.classList.add("hidden");
+    document.getElementById("btn-torch")?.classList.add("hidden");
+    document.getElementById("btn-switch-camera")?.classList.add("hidden");
+    const btn = document.getElementById("btn-toggle-scanner");
+    const label = document.getElementById("btn-scanner-label");
+    if (btn) {
+      btn.classList.remove("bg-rose-600", "hover:bg-rose-700");
+      btn.classList.add("bg-teal-700", "hover:bg-teal-800");
+    }
+    if (label) label.textContent = "Escanear Código (Barras / QR)";
+  }
 }
 
 function checkTorchCapability() {
   const torchBtn = document.getElementById("btn-torch");
+  if (!torchBtn) return;
   try {
-    const caps = state.html5QrCode?.getRunningTrackCapabilities?.();
+    const caps = state.videoTrack?.getCapabilities?.();
     torchBtn.classList.toggle("hidden", !(caps && caps.torch));
+    torchBtn.textContent = "🔦 Luz";
   } catch (_) {
     torchBtn.classList.add("hidden");
   }
 }
 
 async function toggleTorch() {
-  if (!state.html5QrCode || !state.scannerRunning) return;
+  if (!state.videoTrack || !state.scannerRunning) return;
   try {
     state.torchOn = !state.torchOn;
-    await state.html5QrCode.applyVideoConstraints({ advanced: [{ torch: state.torchOn }] });
+    await state.videoTrack.applyConstraints({ advanced: [{ torch: state.torchOn }] });
     document.getElementById("btn-torch").textContent = state.torchOn ? "💡 Apagar" : "🔦 Luz";
   } catch (_) {
     showToast("Linterna no soportada en este equipo.", "info");
   }
 }
 
-function onCodeScanned(decodedText, decodedResult) {
+function onCodeScanned(decodedText, formatName = "") {
   const code = sanitizeCode(decodedText);
   if (!code) return;
 
+  // 0ms de espera si escaneas un producto DISTINTO; 1.4s si sigues apuntando al MISMO código
   const now = Date.now();
-  if (code === state.lastScanCode && now - state.lastScanTime < 1600) return;
+  if (code === state.lastScanCode && now - state.lastScanTime < 1400) return;
   state.lastScanCode = code;
   state.lastScanTime = now;
 
-  const formatName = decodedResult?.result?.format?.formatName || "";
+  flashScanSuccess();
   processScannedCode(code, formatName);
 }
 
@@ -2846,13 +3044,19 @@ function bindEvents() {
     );
   });
 
-  // Escáner, Cambio de Lente, Foto & Manual Input
+  // Escáner Turbo HD, Zoom, Cambio de Lente, Foto & Manual Input
   document.getElementById("btn-toggle-scanner").addEventListener("click", () => {
     if (state.scannerRunning) stopScanner();
     else startScanner();
   });
   document.getElementById("btn-switch-camera").addEventListener("click", switchCamera);
   document.getElementById("btn-torch").addEventListener("click", toggleTorch);
+  document.getElementById("scanner-zoom-slider").addEventListener("input", (e) => {
+    applyScannerZoom(e.target.value);
+  });
+  document.querySelectorAll(".zoom-preset-btn").forEach((btn) => {
+    btn.addEventListener("click", () => applyScannerZoom(btn.dataset.zoomPreset));
+  });
   const photoInput = document.getElementById("input-scan-photo");
   document.getElementById("btn-scan-photo").addEventListener("click", () => photoInput.click());
   photoInput.addEventListener("change", async (e) => {
@@ -3130,3 +3334,5 @@ function registerServiceWorker() {
 bindEvents();
 registerServiceWorker();
 initAuthObserver();
+// Pre-calentar motor ZXing-C++ WASM / BarcodeDetector en segundo plano para arranque instantáneo
+setTimeout(() => { getFastBarcodeDetector().catch(() => {}); }, 1000);
