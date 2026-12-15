@@ -587,10 +587,12 @@
             </select>
             <select id="inv-filter-stock"
               class="px-3 py-2.5 rounded-xl border border-stone-300 bg-paper/60 focus:bg-white text-sm font-semibold text-stone-800 outline-none">
-              <option value="ALL">Todo estado de stock</option>
+              <option value="ALL">Todo estado / salud</option>
               <option value="OK">Disponible</option>
               <option value="LOW">Bajo stock (Alerta)</option>
               <option value="OUT">Agotado (0)</option>
+              <option value="LOW_MARGIN">⚠️ Margen bajo (&lt;15%)</option>
+              <option value="DORMANT">🧊 Dormidos (+30 días)</option>
             </select>
           </div>
         </div>
@@ -658,6 +660,41 @@
           </div>
         </div>
 
+        <!-- Punto de Equilibrio Mensual (Termómetro en Vivo) -->
+        <div class="warm-card rounded-3xl p-4 sm:p-5 space-y-3.5 border-amber-200/80">
+          <div class="flex flex-wrap items-start justify-between gap-2">
+            <div>
+              <h3 class="text-sm font-extrabold text-stone-900">🎯 Punto de Equilibrio del Mes</h3>
+              <p class="text-[11px] text-stone-500">Utilidad bruta generada (Ventas − Costo) vs. tus gastos fijos mensuales</p>
+            </div>
+            <span id="pe-status-badge" class="px-2.5 py-1 rounded-full text-[11px] font-black bg-amber-100 text-amber-900">0% cubierto</span>
+          </div>
+
+          <!-- Progress Bar -->
+          <div class="space-y-1.5">
+            <div class="w-full h-3.5 bg-sand rounded-full overflow-hidden border border-stone-200/80">
+              <div id="pe-progress-bar" class="h-full bg-amber-500 rounded-full transition-all duration-500" style="width: 0%"></div>
+            </div>
+            <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span class="text-stone-600">Utilidad bruta: <strong id="pe-gross-profit" class="text-teal-900">$0</strong> <span id="pe-avg-margin" class="text-[11px] text-stone-400">(0% margen prom.)</span></span>
+              <span class="text-stone-600">Gastos fijos meta: <strong id="pe-fixed-target" class="text-stone-900">$0</strong></span>
+            </div>
+            <p id="pe-message" class="text-xs font-bold text-stone-700 bg-paper px-3 py-2 rounded-xl border border-stone-200/70">
+              Define tus gastos fijos mensuales (arriendo, luz, sueldos) para activar el termómetro.
+            </p>
+          </div>
+
+          <!-- Inline Fixed Costs Goal Editor -->
+          <form id="form-pe-meta" class="flex flex-wrap sm:flex-nowrap items-center gap-2 pt-1">
+            <label for="pe-meta-input" class="text-[11px] font-bold text-stone-600 shrink-0">Meta gastos fijos (CLP):</label>
+            <input id="pe-meta-input" type="number" min="0" step="1000" placeholder="Ej. 500000"
+              class="flex-1 min-w-[130px] px-3 py-1.5 rounded-xl border border-stone-300 bg-white text-xs sm:text-sm font-extrabold outline-none focus:border-teal-600" />
+            <button type="submit" class="px-3.5 py-1.5 rounded-xl bg-pine-900 hover:bg-pine-800 text-paper text-xs font-extrabold shrink-0 transition">
+              💾 Guardar Meta
+            </button>
+          </form>
+        </div>
+
         <!-- Comparative Chart -->
         <div class="warm-card rounded-3xl p-4 sm:p-5 space-y-3">
           <div class="flex flex-wrap items-center justify-between gap-2">
@@ -672,15 +709,16 @@
           </div>
         </div>
 
-        <!-- Top Sellers -->
+        <!-- Top Sellers & Utilidad Real del Mes -->
         <div class="warm-card rounded-3xl overflow-hidden">
           <div class="p-4 sm:p-5 border-b border-stone-100 flex flex-wrap items-center justify-between gap-2">
             <div>
-              <h3 class="text-sm font-extrabold text-stone-900">🏆 Productos Más Vendidos del Mes</h3>
-              <p class="text-xs text-stone-500">Rotación en vivo para priorizar tus pedidos</p>
+              <h3 class="text-sm font-extrabold text-stone-900">🏆 Rentabilidad & Más Vendidos del Mes</h3>
+              <p class="text-xs text-stone-500">Utilidad real (Venta − Costo) y margen por producto</p>
             </div>
             <select id="top-sellers-sort" class="text-xs font-bold bg-sand border border-stone-200 rounded-xl px-2.5 py-1.5 outline-none">
-              <option value="monto">Ordenar por Monto ($)</option>
+              <option value="utilidad">Ordenar por Utilidad Real ($)</option>
+              <option value="monto">Ordenar por Ventas ($)</option>
               <option value="unidades">Ordenar por Unidades</option>
             </select>
           </div>
@@ -688,19 +726,58 @@
             <table class="w-full text-left text-xs sm:text-sm">
               <thead class="bg-paper text-stone-500 uppercase text-[11px] font-bold">
                 <tr>
-                  <th class="px-4 py-2.5">#</th>
-                  <th class="px-4 py-2.5">Producto</th>
-                  <th class="px-4 py-2.5 text-right">Unidades</th>
-                  <th class="px-4 py-2.5 text-right">Recaudado</th>
-                  <th class="px-4 py-2.5 text-right">Stock</th>
+                  <th class="px-3 sm:px-4 py-2.5">#</th>
+                  <th class="px-3 sm:px-4 py-2.5">Producto</th>
+                  <th class="px-3 py-2.5 text-right">Uds.</th>
+                  <th class="px-3 py-2.5 text-right">Venta</th>
+                  <th class="px-3 py-2.5 text-right">Utilidad</th>
+                  <th class="px-3 sm:px-4 py-2.5 text-right">Stock</th>
                 </tr>
               </thead>
               <tbody id="top-sellers-tbody" class="divide-y divide-stone-100">
                 <tr>
-                  <td colspan="5" class="px-4 py-6 text-center text-stone-400">Sin ventas registradas en este mes.</td>
+                  <td colspan="6" class="px-4 py-6 text-center text-stone-400">Sin ventas registradas en este mes.</td>
                 </tr>
               </tbody>
             </table>
+          </div>
+        </div>
+
+        <!-- Predictor de Días de Stock (Últimos 30 días reales) -->
+        <div class="warm-card rounded-3xl overflow-hidden">
+          <div class="p-4 sm:p-5 border-b border-stone-100 flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 class="text-sm font-extrabold text-stone-900">⏳ Predictor de Días de Stock (Próximos a Agotarse)</h3>
+              <p class="text-xs text-stone-500">Calculado según tu ritmo real de ventas de los últimos 30 días</p>
+            </div>
+            <span id="predictor-urgent-count" class="px-2.5 py-1 rounded-full text-[11px] font-black bg-teal-50 text-teal-900">0 alertas</span>
+          </div>
+          <div id="stock-predictor-list" class="divide-y divide-stone-100">
+            <p class="p-6 text-center text-xs text-stone-400">Registra ventas para predecir cuántos días te alcanza el stock.</p>
+          </div>
+        </div>
+
+        <!-- Salud del Inventario: Productos Dormidos (+30d) & Márgenes Bajos -->
+        <div class="warm-card rounded-3xl overflow-hidden">
+          <div class="p-4 sm:p-5 border-b border-stone-100 flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 class="text-sm font-extrabold text-stone-900">🩺 Salud del Inventario</h3>
+              <p id="health-subtitle" class="text-xs text-stone-500">Capital estancado sin rotación y alertas de margen</p>
+            </div>
+            <div class="inline-flex rounded-xl bg-sand p-0.5 text-xs font-bold">
+              <button id="btn-health-dormant" type="button" class="px-2.5 py-1 rounded-lg bg-white text-stone-900 shadow-xs">🧊 Dormidos (+30d)</button>
+              <button id="btn-health-margin" type="button" class="px-2.5 py-1 rounded-lg text-stone-500 hover:text-stone-800">⚠️ Margen Bajo</button>
+            </div>
+          </div>
+
+          <!-- Resumen capital estancado (solo en pestaña Dormidos) -->
+          <div id="dormant-summary-bar" class="px-4 sm:px-5 py-2.5 bg-amber-50/70 border-b border-amber-100 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span class="font-bold text-amber-950">Capital inmovilizado (+30 días sin venta):</span>
+            <strong id="dormant-capital-total" class="text-sm font-black text-amber-900">$0</strong>
+          </div>
+
+          <div id="inventory-health-list" class="divide-y divide-stone-100">
+            <p class="p-6 text-center text-xs text-stone-400">Analizando inventario...</p>
           </div>
         </div>
 
@@ -973,6 +1050,12 @@
             <input id="prod-b2b" type="number" min="0" step="1" required value="0"
               class="w-full px-3 py-2.5 rounded-xl border border-amber-300 bg-amber-50/40 text-sm font-bold focus:border-amber-600 outline-none" />
           </div>
+        </div>
+
+        <!-- Live Margin Preview Inside Product Modal -->
+        <div id="prod-margin-preview" class="p-2.5 rounded-xl bg-paper border border-stone-200 text-xs font-bold text-stone-600 flex flex-wrap items-center justify-between gap-1">
+          <span>Margen B2C: —</span>
+          <span>Margen B2B: —</span>
         </div>
 
         <div class="flex gap-2 pt-2">

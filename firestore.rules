@@ -1,7 +1,7 @@
 rules_version = '2';
 
 // ===============================================================
-// Assumed Data Model - ControlPOS & Inventario (Barras + QR) v5
+// Assumed Data Model - ControlPOS & Inventario (Barras + QR) v6
 // ===============================================================
 //
 // This security rules file assumes the following Cloud Firestore structures:
@@ -11,6 +11,13 @@ rules_version = '2';
 // Fields (all 2 required, strict schema):
 //   - adminUid: string (required, immutable, must equal request.auth.uid on create)
 //   - initializedAt: timestamp (required, immutable, must equal request.time on create)
+//
+// Document ID: finanzas (singleton, break-even & margin threshold settings)
+// Fields (all 4 required, strict schema):
+//   - gastosFijosMeta: int (required, 0..1000000000) - Monthly fixed expenses target in CLP
+//   - margenAlertaPct: int (required, 0..100) - Low-margin warning threshold (%)
+//   - updatedBy: string (required, 1..60 chars) - Staff display name who updated the target
+//   - updatedAt: timestamp (required, must equal request.time on create & update)
 //
 // Collection: usuarios (Team Profiles & RBAC)
 // Document ID: {uid} (Firebase Auth UID, 1..128 chars)
@@ -201,6 +208,23 @@ service cloud.firestore {
         data.adminUid == request.auth.uid &&
         data.initializedAt is timestamp &&
         data.initializedAt == request.time;
+    }
+
+    // Validator for singleton finance/break-even settings document `config/finanzas`.
+    function isValidConfigFinanzas(data) {
+      let allowedFields = [
+        'gastosFijosMeta',
+        'margenAlertaPct',
+        'updatedBy',
+        'updatedAt'
+      ];
+      return hasOnlyAllowedFields(data, allowedFields) &&
+        hasRequiredFields(data, allowedFields) &&
+        isValidInt(data.gastosFijosMeta, 0, 1000000000) &&
+        isValidInt(data.margenAlertaPct, 0, 100) &&
+        isValidString(data.updatedBy, 1, 60) &&
+        data.updatedAt is timestamp &&
+        data.updatedAt == request.time;
     }
 
     // Full schema and business-logic validator for `usuarios/{uid}`.
@@ -401,6 +425,20 @@ service cloud.firestore {
 
       // Strictly immutable once claimed.
       allow update, delete: if false;
+    }
+
+    // Break-Even & Margin Alert Settings Singleton
+    match /config/finanzas {
+      // Active store staff can read break-even target and margin warning threshold.
+      allow get: if isActiveStaff();
+      allow list: if false;
+
+      // Active staff can create/update finance targets with strict schema validation.
+      // To restrict target edits to Admins only, replace `isActiveStaff()` with `isAdmin()`.
+      allow create, update: if isActiveStaff() &&
+        isValidConfigFinanzas(request.resource.data);
+
+      allow delete: if false;
     }
 
     // Team Profiles & Role-Based Access Control (contains staff email PII)

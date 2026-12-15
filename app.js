@@ -96,9 +96,13 @@ const state = {
   productsList: [],
   servicesList: [],
   dailyCaja: null, // { fondoInicial, efectivoContado, arqueoCerrado, nota }
+  financeConfig: { gastosFijosMeta: 0, margenAlertaPct: 15 },
   monthMovements: [],
   dailyMovements: [],
   todayMovements: [],
+  last30DaysMovements: [],
+  velocity30dMap: new Map(), // codigo -> { unidades, monto, ultimaFecha }
+  healthTab: "dormant", // 'dormant' | 'margin'
 
   // Carrito multi-producto
   cart: [], // [{ codigo, nombre, cantidad, precioUnitario, esServicio }]
@@ -134,6 +138,8 @@ const state = {
   unsubProducts: null,
   unsubServices: null,
   unsubCaja: null,
+  unsubFinConfig: null,
+  unsubLast30: null,
   unsubMonth: null,
   unsubDaily: null,
   unsubToday: null,
@@ -376,6 +382,8 @@ function stopAllListeners() {
   if (state.unsubProducts) { state.unsubProducts(); state.unsubProducts = null; }
   if (state.unsubServices) { state.unsubServices(); state.unsubServices = null; }
   if (state.unsubCaja) { state.unsubCaja(); state.unsubCaja = null; }
+  if (state.unsubFinConfig) { state.unsubFinConfig(); state.unsubFinConfig = null; }
+  if (state.unsubLast30) { state.unsubLast30(); state.unsubLast30 = null; }
   if (state.unsubMonth) { state.unsubMonth(); state.unsubMonth = null; }
   if (state.unsubDaily) { state.unsubDaily(); state.unsubDaily = null; }
   if (state.unsubToday) { state.unsubToday(); state.unsubToday = null; }
@@ -774,10 +782,79 @@ function startRealtimeListeners() {
   );
 
   subscribeServices();
+  subscribeFinanceConfig();
+  subscribeLast30DaysSales();
   subscribeMonthMovements(state.selectedMonth);
   subscribeDailyMovements(state.selectedDate);
   subscribeDailyCaja(state.selectedDate);
   subscribeTodayMovements();
+}
+
+function subscribeFinanceConfig() {
+  if (!state.user) return;
+  if (state.unsubFinConfig) state.unsubFinConfig();
+
+  state.unsubFinConfig = onSnapshot(
+    doc(db, "config", "finanzas"),
+    (docSnap) => {
+      if (docSnap.exists()) {
+        const d = docSnap.data();
+        state.financeConfig = {
+          gastosFijosMeta: Number(d.gastosFijosMeta) || 0,
+          margenAlertaPct: Number(d.margenAlertaPct) || 15,
+        };
+      } else {
+        state.financeConfig = { gastosFijosMeta: 0, margenAlertaPct: 15 };
+      }
+      const metaInput = document.getElementById("pe-meta-input");
+      if (metaInput && document.activeElement !== metaInput) {
+        metaInput.value = state.financeConfig.gastosFijosMeta || "";
+      }
+      renderFinances();
+      renderInventory();
+    },
+    (err) => console.warn("Config finanzas:", err)
+  );
+}
+
+function subscribeLast30DaysSales() {
+  if (!state.user) return;
+  if (state.unsubLast30) state.unsubLast30();
+
+  const d30 = new Date();
+  d30.setDate(d30.getDate() - 30);
+  const cutoffStr = getLocalDateStr(d30);
+
+  // Consulta de rango sobre 1 solo campo (no requiere índices compuestos manuales)
+  const q = query(collection(db, "movimientos"), where("fechaDia", ">=", cutoffStr));
+  state.unsubLast30 = onSnapshot(
+    q,
+    (snapshot) => {
+      const movs = [];
+      const velMap = new Map();
+      snapshot.forEach((docSnap) => {
+        const m = docSnap.data();
+        movs.push(m);
+        if ((m.tipo === "VENTA_B2C" || m.tipo === "VENTA_B2B") && m.productoCodigo) {
+          const prev = velMap.get(m.productoCodigo) || {
+            unidades: 0,
+            monto: 0,
+            ultimaFecha: "",
+          };
+          prev.unidades += Number(m.cantidad) || 0;
+          prev.monto += Number(m.montoTotal) || 0;
+          if ((m.fechaDia || "") > prev.ultimaFecha) prev.ultimaFecha = m.fechaDia || "";
+          velMap.set(m.productoCodigo, prev);
+        }
+      });
+      state.last30DaysMovements = movs;
+      state.velocity30dMap = velMap;
+      renderInventory();
+      renderStockPredictor();
+      renderInventoryHealth();
+    },
+    (err) => console.warn("Velocidad 30d:", err)
+  );
 }
 
 function subscribeServices() {
@@ -2048,8 +2125,48 @@ function renderRecentHomeMovements() {
 }
 
 // =============================================================================
-// 11. INVENTARIO COMPLETO (RENDERIZADO + CRUD)
+// 11. INVENTARIO COMPLETO (RENDERIZADO + MARGEN + PREDICTOR + CRUD)
 // =============================================================================
+function computeMarginInfo(costo, venta) {
+  const c = Math.max(0, Number(costo) || 0);
+  const v = Math.max(0, Number(venta) || 0);
+  const gain = v - c;
+  const pct = v > 0 ? Math.round((gain / v) * 100) : 0;
+  const threshold = state.financeConfig?.margenAlertaPct || 15;
+  const isLoss = (c > 0 && v <= c) || gain < 0;
+  const isLow = !isLoss && v > 0 && pct < threshold;
+  return { gain, pct, isLoss, isLow };
+}
+
+function updateProductModalMarginPreview() {
+  const box = document.getElementById("prod-margin-preview");
+  if (!box) return;
+  const costo = Number(document.getElementById("prod-costo")?.value) || 0;
+  const b2c = Number(document.getElementById("prod-b2c")?.value) || 0;
+  const rawB2B = document.getElementById("prod-b2b")?.value;
+  const b2b = rawB2B === "" ? b2c : Number(rawB2B) || 0;
+
+  if (!b2c && !costo) {
+    box.className = "p-2.5 rounded-xl bg-paper border border-stone-200 text-xs font-bold text-stone-500 flex flex-wrap items-center justify-between gap-1";
+    box.innerHTML = `<span>Margen B2C: —</span><span>Margen B2B: —</span>`;
+    return;
+  }
+
+  const mB2C = computeMarginInfo(costo, b2c);
+  const mB2B = computeMarginInfo(costo, b2b);
+
+  const tone = mB2C.isLoss
+    ? "bg-rose-50 border-rose-300 text-rose-800"
+    : mB2C.isLow
+    ? "bg-amber-50 border-amber-300 text-amber-900"
+    : "bg-teal-50/70 border-teal-200 text-teal-900";
+
+  box.className = `p-2.5 rounded-xl border text-xs font-bold flex flex-wrap items-center justify-between gap-1 ${tone}`;
+  box.innerHTML = `
+    <span>${mB2C.isLoss ? "🔴 Bajo costo" : mB2C.isLow ? "⚠️ Margen bajo" : "📈"} B2C: ${mB2C.gain >= 0 ? "+" : ""}${formatCLP(mB2C.gain)} (${mB2C.pct}%)</span>
+    <span class="opacity-80">B2B: ${mB2B.gain >= 0 ? "+" : ""}${formatCLP(mB2B.gain)} (${mB2B.pct}%)</span>`;
+}
+
 function renderInventory() {
   const listEl = document.getElementById("inventory-list");
   const search = (document.getElementById("inv-search").value || "").trim().toLowerCase();
@@ -2077,10 +2194,15 @@ function renderInventory() {
   const filtered = state.productsList.filter((p) => {
     const s = Number(p.stockActual) || 0;
     const min = Number(p.stockMinimo) || 0;
+    const mInfo = computeMarginInfo(p.precioCosto, p.precioVentaB2C);
+    const vel = state.velocity30dMap.get(p.codigo);
+
     if (catFilter !== "ALL" && p.categoria !== catFilter) return false;
     if (stockFilter === "OUT" && s !== 0) return false;
     if (stockFilter === "LOW" && !(s > 0 && s <= min)) return false;
     if (stockFilter === "OK" && s <= min) return false;
+    if (stockFilter === "LOW_MARGIN" && !(mInfo.isLoss || mInfo.isLow)) return false;
+    if (stockFilter === "DORMANT" && !(s > 0 && (!vel || vel.unidades === 0))) return false;
     if (search) {
       const hay = `${p.nombre || ""} ${p.codigo || ""} ${p.categoria || ""}`.toLowerCase();
       if (!hay.includes(search)) return false;
@@ -2092,7 +2214,7 @@ function renderInventory() {
     listEl.innerHTML = `
       <div class="warm-card rounded-2xl p-8 text-center space-y-2">
         <p class="text-stone-600 text-sm font-bold">No se encontraron productos.</p>
-        <p class="text-xs text-stone-400">Escanea un código nuevo, crea un producto manual o carga los ejemplos.</p>
+        <p class="text-xs text-stone-400">Escanea un código nuevo, cambia el filtro o carga los ejemplos.</p>
       </div>`;
     return;
   }
@@ -2103,6 +2225,8 @@ function renderInventory() {
       const min = Number(p.stockMinimo) || 0;
       const isOut = stock === 0;
       const isLow = stock > 0 && stock <= min;
+      const mInfo = computeMarginInfo(p.precioCosto, p.precioVentaB2C);
+      const vel = state.velocity30dMap.get(p.codigo);
 
       const stockBadge = isOut
         ? `<span class="px-2 py-0.5 rounded-full text-[11px] font-extrabold bg-rose-100 text-rose-700 border border-rose-200">Agotado (0)</span>`
@@ -2110,17 +2234,41 @@ function renderInventory() {
         ? `<span class="px-2 py-0.5 rounded-full text-[11px] font-extrabold bg-amber-100 text-amber-800 border border-amber-300">⚠️ Bajo: ${stock}</span>`
         : `<span class="px-2 py-0.5 rounded-full text-[11px] font-extrabold bg-teal-50 text-teal-900 border border-teal-200">Stock: ${stock}</span>`;
 
+      const marginBadge = mInfo.isLoss
+        ? `<span class="px-2 py-0.5 rounded-full text-[10px] font-black bg-rose-600 text-white">🔴 Bajo costo (${mInfo.pct}%)</span>`
+        : mInfo.isLow
+        ? `<span class="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-amber-100 text-amber-900 border border-amber-300">⚠️ Margen ${mInfo.pct}% (${formatCLP(mInfo.gain)})</span>`
+        : `<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-50 text-emerald-800 border border-emerald-200">Margen ${mInfo.pct}% (+${formatCLP(mInfo.gain)})</span>`;
+
+      let velocityBadge = "";
+      if (vel && vel.unidades > 0) {
+        const daysLeft = Math.floor(stock / (vel.unidades / 30));
+        if (daysLeft <= 7) {
+          velocityBadge = `<span class="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-rose-50 text-rose-700 border border-rose-200">⏳ ~${daysLeft}d stock</span>`;
+        } else if (daysLeft <= 15) {
+          velocityBadge = `<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-50 text-amber-800 border border-amber-200">⏳ ~${daysLeft}d stock</span>`;
+        }
+      } else if (stock > 0 && state.last30DaysMovements.length > 0) {
+        velocityBadge = `<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-stone-100 text-stone-500 border border-stone-200">🧊 +30d sin venta</span>`;
+      }
+
+      const cardBorder = mInfo.isLoss || isOut ? "border-rose-300" : isLow || mInfo.isLow ? "border-amber-200" : "";
+
       return `
-        <div class="warm-card rounded-2xl ${isOut ? "border-rose-200" : isLow ? "border-amber-200" : ""} p-3.5 sm:p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div class="min-w-0 space-y-1">
+        <div class="warm-card rounded-2xl ${cardBorder} p-3.5 sm:p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div class="min-w-0 space-y-1.5">
             <div class="flex flex-wrap items-center gap-1.5">
               <span class="px-1.5 py-0.5 rounded text-[10px] font-extrabold ${p.tipoCodigo === "QR" ? "bg-amber-700 text-white" : "bg-pine-900 text-paper"}">${escapeHtml(p.tipoCodigo || "BARRAS")}</span>
               <span class="px-2 py-0.5 rounded text-[10px] font-bold bg-sand text-stone-700">${escapeHtml(p.categoria || "Otros")}</span>
               <span class="font-mono text-[11px] text-stone-400">${escapeHtml(p.codigo)}</span>
             </div>
             <h3 class="font-extrabold text-stone-900 text-sm sm:text-base truncate">${escapeHtml(p.nombre)}</h3>
-            <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+            <div class="flex flex-wrap items-center gap-1.5 text-xs">
               ${stockBadge}
+              ${marginBadge}
+              ${velocityBadge}
+            </div>
+            <div class="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs">
               <span class="text-stone-500">B2C: <strong class="text-teal-800">${formatCLP(p.precioVentaB2C)}</strong></span>
               <span class="text-stone-500">B2B: <strong class="text-amber-800">${formatCLP(p.precioVentaB2B)}</strong></span>
               <span class="text-stone-400">Costo: ${formatCLP(p.precioCosto)}</span>
@@ -2348,6 +2496,7 @@ function openProductModal(product = null, opts = {}) {
     document.getElementById("prod-b2b").value = "";
   }
 
+  updateProductModalMarginPreview();
   openModal("modal-producto");
   setTimeout(() => {
     (opts.prefillCode ? document.getElementById("prod-nombre") : codeInput).focus();
@@ -2642,8 +2791,238 @@ async function handleOperationalExpenseSubmit(e) {
 }
 
 // =============================================================================
-// 14. FINANZAS MENSUALES, CHART.JS Y TOP SELLERS
+// 14. FINANZAS MENSUALES, PUNTO DE EQUILIBRIO, RENTABILIDAD Y SALUD DE STOCK
 // =============================================================================
+function renderBreakEven({ ingresosTotales, utilidadBruta, gastosOp }) {
+  const metaGuardada = Number(state.financeConfig?.gastosFijosMeta) || 0;
+  const target = Math.max(metaGuardada, gastosOp);
+  const avgMarginPct = ingresosTotales > 0 ? Math.round((utilidadBruta / ingresosTotales) * 100) : 0;
+
+  document.getElementById("pe-gross-profit").textContent = formatCLP(utilidadBruta);
+  document.getElementById("pe-avg-margin").textContent = `(${avgMarginPct}% margen prom.)`;
+  document.getElementById("pe-fixed-target").textContent = formatCLP(target);
+
+  const bar = document.getElementById("pe-progress-bar");
+  const badge = document.getElementById("pe-status-badge");
+  const msg = document.getElementById("pe-message");
+
+  if (target <= 0) {
+    bar.style.width = "0%";
+    bar.className = "h-full bg-stone-400 rounded-full transition-all duration-500";
+    badge.textContent = "Sin meta";
+    badge.className = "px-2.5 py-1 rounded-full text-[11px] font-black bg-sand text-stone-600";
+    msg.textContent = "Ingresa tu meta de gastos fijos mensuales abajo (arriendo, luz, sueldos) para medir tu punto de equilibrio.";
+    return;
+  }
+
+  const rawPct = Math.round((Math.max(0, utilidadBruta) / target) * 100);
+  const clampedPct = Math.min(100, Math.max(0, rawPct));
+  bar.style.width = `${clampedPct}%`;
+
+  if (utilidadBruta >= target) {
+    const excedente = utilidadBruta - target;
+    bar.className = "h-full bg-teal-600 rounded-full transition-all duration-500";
+    badge.textContent = `🎉 ${rawPct}% cubierto`;
+    badge.className = "px-2.5 py-1 rounded-full text-[11px] font-black bg-teal-100 text-teal-900";
+    msg.textContent = `¡Punto de equilibrio superado! Ya cubriste tus gastos fijos del mes y llevas +${formatCLP(excedente)} de utilidad libre.`;
+  } else {
+    const faltanteUtilidad = target - Math.max(0, utilidadBruta);
+    const ventasNecesarias = avgMarginPct > 5 ? Math.ceil(faltanteUtilidad / (avgMarginPct / 100)) : 0;
+    bar.className = `h-full rounded-full transition-all duration-500 ${clampedPct >= 70 ? "bg-amber-500" : "bg-orange-500"}`;
+    badge.textContent = `${clampedPct}% cubierto`;
+    badge.className = "px-2.5 py-1 rounded-full text-[11px] font-black bg-amber-100 text-amber-900";
+    msg.textContent =
+      ventasNecesarias > 0
+        ? `Te faltan ${formatCLP(faltanteUtilidad)} de utilidad bruta (≈ ${formatCLP(ventasNecesarias)} en ventas a tu margen promedio del ${avgMarginPct}%).`
+        : `Te faltan ${formatCLP(faltanteUtilidad)} de utilidad bruta para cubrir tus gastos fijos del mes.`;
+  }
+}
+
+async function handleSavePeMeta(e) {
+  e.preventDefault();
+  const meta = Math.max(0, Math.round(Number(document.getElementById("pe-meta-input").value) || 0));
+  try {
+    await setDoc(doc(db, "config", "finanzas"), {
+      gastosFijosMeta: meta,
+      margenAlertaPct: state.financeConfig?.margenAlertaPct || 15,
+      updatedBy: getCurrentUserName(),
+      updatedAt: serverTimestamp(),
+    });
+    playBeep("success");
+    showToast(`Meta de gastos fijos guardada (${formatCLP(meta)}).`);
+  } catch (err) {
+    handleFirestoreError("config-finanzas", err);
+  }
+}
+
+function renderStockPredictor() {
+  const container = document.getElementById("stock-predictor-list");
+  const countPill = document.getElementById("predictor-urgent-count");
+  if (!container) return;
+
+  const predictions = [];
+  state.productsList.forEach((p) => {
+    const vel = state.velocity30dMap.get(p.codigo);
+    if (!vel || vel.unidades <= 0) return;
+
+    const stock = Number(p.stockActual) || 0;
+    const dailyRate = vel.unidades / 30;
+    const weeklyRate = (dailyRate * 7).toFixed(1);
+    const daysLeft = Math.floor(stock / dailyRate);
+    const suggestedOrder = Math.max(0, Math.ceil(dailyRate * 30) - stock);
+    const estCost = suggestedOrder * (Number(p.precioCosto) || 0);
+
+    predictions.push({
+      producto: p,
+      stock,
+      unidades30d: vel.unidades,
+      weeklyRate,
+      daysLeft,
+      suggestedOrder,
+      estCost,
+    });
+  });
+
+  predictions.sort((a, b) => a.daysLeft - b.daysLeft || b.unidades30d - a.unidades30d);
+
+  const urgentCount = predictions.filter((x) => x.daysLeft <= 10).length;
+  if (countPill) {
+    countPill.textContent = urgentCount > 0 ? `⚠️ ${urgentCount} urgentes` : `${predictions.length} activos`;
+    countPill.className =
+      urgentCount > 0
+        ? "px-2.5 py-1 rounded-full text-[11px] font-black bg-rose-100 text-rose-800"
+        : "px-2.5 py-1 rounded-full text-[11px] font-black bg-teal-50 text-teal-900";
+  }
+
+  if (predictions.length === 0) {
+    container.innerHTML = `<p class="p-6 text-center text-xs text-stone-400">Registra ventas para predecir cuántos días te alcanza el stock de cada producto.</p>`;
+    return;
+  }
+
+  container.innerHTML = predictions
+    .slice(0, 12)
+    .map((item) => {
+      const p = item.producto;
+      const badge =
+        item.daysLeft === 0
+          ? `<span class="px-2 py-0.5 rounded-full text-[11px] font-black bg-rose-600 text-white">🔴 Agotado</span>`
+          : item.daysLeft <= 7
+          ? `<span class="px-2 py-0.5 rounded-full text-[11px] font-black bg-rose-100 text-rose-800 border border-rose-200">⏳ ~${item.daysLeft} días</span>`
+          : item.daysLeft <= 15
+          ? `<span class="px-2 py-0.5 rounded-full text-[11px] font-extrabold bg-amber-100 text-amber-900 border border-amber-200">⏳ ~${item.daysLeft} días</span>`
+          : `<span class="px-2 py-0.5 rounded-full text-[11px] font-bold bg-teal-50 text-teal-900 border border-teal-200">✅ ~${item.daysLeft} días</span>`;
+
+      const suggestText =
+        item.suggestedOrder > 0
+          ? `Pedir +${item.suggestedOrder} u. (${formatCLP(item.estCost)})`
+          : "Stock cubierto para 30 días";
+
+      return `
+        <div class="p-3.5 sm:px-5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 hover:bg-paper/60">
+          <div class="min-w-0 space-y-1">
+            <div class="flex flex-wrap items-center gap-1.5">
+              ${badge}
+              <span class="text-[11px] font-bold text-stone-500">Ritmo: ${item.weeklyRate} u./sem · Stock: ${item.stock}</span>
+            </div>
+            <p class="font-extrabold text-sm text-stone-900 truncate">${escapeHtml(p.nombre)}</p>
+            <p class="text-[11px] text-stone-500">${suggestText}</p>
+          </div>
+          <button type="button" data-predict-restock="${escapeHtml(p.codigo)}"
+            class="px-3 py-1.5 rounded-xl bg-sky-50 hover:bg-sky-100 border border-sky-200 text-sky-900 text-xs font-extrabold shrink-0 transition">
+            📦 Reponer
+          </button>
+        </div>`;
+    })
+    .join("");
+}
+
+function renderInventoryHealth() {
+  const listEl = document.getElementById("inventory-health-list");
+  const summaryBar = document.getElementById("dormant-summary-bar");
+  const capitalEl = document.getElementById("dormant-capital-total");
+  if (!listEl) return;
+
+  if (state.healthTab === "dormant") {
+    summaryBar.classList.remove("hidden");
+    const dormant = [];
+    let totalTrapped = 0;
+
+    state.productsList.forEach((p) => {
+      const stock = Number(p.stockActual) || 0;
+      const vel = state.velocity30dMap.get(p.codigo);
+      if (stock > 0 && (!vel || vel.unidades === 0)) {
+        const trapped = stock * (Number(p.precioCosto) || 0);
+        totalTrapped += trapped;
+        dormant.push({ producto: p, stock, trapped });
+      }
+    });
+
+    dormant.sort((a, b) => b.trapped - a.trapped || b.stock - a.stock);
+    capitalEl.textContent = formatCLP(totalTrapped);
+
+    if (dormant.length === 0) {
+      listEl.innerHTML = `<p class="p-6 text-center text-xs text-teal-800 font-bold">✅ ¡Excelente! Todo tu inventario con stock tuvo ventas en los últimos 30 días.</p>`;
+      return;
+    }
+
+    listEl.innerHTML = dormant
+      .slice(0, 15)
+      .map(
+        ({ producto: p, stock, trapped }) => `
+        <div class="p-3.5 sm:px-5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 hover:bg-paper/60">
+          <div class="min-w-0">
+            <p class="font-extrabold text-sm text-stone-900 truncate">${escapeHtml(p.nombre)}</p>
+            <p class="text-xs text-stone-500">Stock parado: <strong>${stock} u.</strong> · Capital estancado: <strong class="text-amber-800">${formatCLP(trapped)}</strong></p>
+          </div>
+          <button type="button" data-health-edit="${escapeHtml(p.codigo)}"
+            class="px-3 py-1.5 rounded-xl bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-900 text-xs font-extrabold shrink-0 transition">
+            🏷️ Editar / Oferta
+          </button>
+        </div>`
+      )
+      .join("");
+  } else {
+    summaryBar.classList.add("hidden");
+    const alerts = [];
+
+    state.productsList.forEach((p) => {
+      const m = computeMarginInfo(p.precioCosto, p.precioVentaB2C);
+      if (m.isLoss || m.isLow) {
+        alerts.push({ producto: p, margin: m });
+      }
+    });
+
+    alerts.sort((a, b) => a.margin.pct - b.margin.pct);
+
+    if (alerts.length === 0) {
+      listEl.innerHTML = `<p class="p-6 text-center text-xs text-teal-800 font-bold">✅ ¡Súper! Ningún producto tiene margen bajo (&lt;${state.financeConfig.margenAlertaPct || 15}%) ni precio bajo costo.</p>`;
+      return;
+    }
+
+    listEl.innerHTML = alerts
+      .slice(0, 15)
+      .map(
+        ({ producto: p, margin: m }) => `
+        <div class="p-3.5 sm:px-5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 hover:bg-paper/60">
+          <div class="min-w-0 space-y-0.5">
+            <div class="flex items-center gap-1.5">
+              <span class="px-2 py-0.5 rounded-full text-[10px] font-black ${m.isLoss ? "bg-rose-600 text-white" : "bg-amber-100 text-amber-900"}">
+                ${m.isLoss ? `🔴 Pérdida (${m.pct}%)` : `⚠️ Margen ${m.pct}%`}
+              </span>
+              <span class="text-xs text-stone-500">Costo ${formatCLP(p.precioCosto)} → B2C ${formatCLP(p.precioVentaB2C)}</span>
+            </div>
+            <p class="font-extrabold text-sm text-stone-900 truncate">${escapeHtml(p.nombre)}</p>
+          </div>
+          <button type="button" data-health-edit="${escapeHtml(p.codigo)}"
+            class="px-3 py-1.5 rounded-xl bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-800 text-xs font-extrabold shrink-0 transition">
+            ✏️ Ajustar Precio
+          </button>
+        </div>`
+      )
+      .join("");
+  }
+}
+
 function renderFinances() {
   const movs = state.monthMovements;
 
@@ -2652,6 +3031,7 @@ function renderFinances() {
   let gastosInvMerma = 0;
   let gastosReposicion = 0;
   let gastosOp = 0;
+  let costoMercaderiaVendida = 0;
 
   const dailyIncome = {};
   const dailyExpense = {};
@@ -2680,20 +3060,28 @@ function renderFinances() {
     }
 
     if (m.tipo === "VENTA_B2C" || m.tipo === "VENTA_B2B") {
+      const prod = state.productsMap.get(m.productoCodigo);
+      const unitCost = prod ? Number(prod.precioCosto) || 0 : 0;
+      const lineCost = unitCost * qty;
+      costoMercaderiaVendida += lineCost;
+
       const key = m.productoCodigo || m.productoNombre;
       const prev = sellersMap.get(key) || {
         codigo: m.productoCodigo || "",
         nombre: m.productoNombre || key,
         unidades: 0,
         monto: 0,
+        costoTotal: 0,
       };
       prev.unidades += qty;
       prev.monto += monto;
+      prev.costoTotal += lineCost;
       sellersMap.set(key, prev);
     }
   });
 
   const ingresosTotales = b2cTotal + b2bTotal;
+  const utilidadBruta = ingresosTotales - costoMercaderiaVendida;
   const gastosInvTotal = gastosInvMerma + gastosReposicion;
   const gastosTotales = gastosInvTotal + gastosOp;
   const gananciaNeta = ingresosTotales - gastosTotales;
@@ -2711,14 +3099,27 @@ function renderFinances() {
   netoEl.className = `text-2xl font-black mt-1 ${gananciaNeta >= 0 ? "text-teal-800" : "text-rose-600"}`;
   document.getElementById("fin-margen-pct").textContent = `${margen}%`;
 
+  // Render Punto de Equilibrio del Mes
+  renderBreakEven({ ingresosTotales, utilidadBruta, gastosOp });
+
   const sortBy = document.getElementById("top-sellers-sort").value;
-  const sellers = Array.from(sellersMap.values()).sort((a, b) =>
-    sortBy === "unidades" ? b.unidades - a.unidades : b.monto - a.monto
-  );
+  const sellers = Array.from(sellersMap.values())
+    .map((s) => ({
+      ...s,
+      utilidad: s.monto - s.costoTotal,
+      margenPct: s.monto > 0 ? Math.round(((s.monto - s.costoTotal) / s.monto) * 100) : 0,
+    }))
+    .sort((a, b) =>
+      sortBy === "unidades"
+        ? b.unidades - a.unidades
+        : sortBy === "monto"
+        ? b.monto - a.monto
+        : b.utilidad - a.utilidad
+    );
 
   const tbody = document.getElementById("top-sellers-tbody");
   if (sellers.length === 0) {
-    tbody.innerHTML = `<tr><td colspan="5" class="px-4 py-6 text-center text-stone-400">Sin ventas registradas en este mes.</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="6" class="px-4 py-6 text-center text-stone-400">Sin ventas registradas en este mes.</td></tr>`;
   } else {
     tbody.innerHTML = sellers
       .slice(0, 15)
@@ -2730,20 +3131,29 @@ function renderFinances() {
             : `<span class="text-teal-800 font-bold">${prod.stockActual}</span>`
           : `<span class="text-stone-400">—</span>`;
 
+        const utilClass = item.utilidad <= 0 ? "text-rose-600" : item.margenPct < 15 ? "text-amber-700" : "text-emerald-700";
+
         return `
           <tr class="hover:bg-paper/70">
-            <td class="px-4 py-2.5 font-extrabold text-stone-400">${idx + 1}</td>
-            <td class="px-4 py-2.5">
+            <td class="px-3 sm:px-4 py-2.5 font-extrabold text-stone-400">${idx + 1}</td>
+            <td class="px-3 sm:px-4 py-2.5">
               <div class="font-bold text-stone-900">${escapeHtml(item.nombre)}</div>
               <div class="text-[10px] font-mono text-stone-400">${escapeHtml(item.codigo)}</div>
             </td>
-            <td class="px-4 py-2.5 text-right font-extrabold text-stone-800">${item.unidades}</td>
-            <td class="px-4 py-2.5 text-right font-extrabold text-teal-800">${formatCLP(item.monto)}</td>
-            <td class="px-4 py-2.5 text-right">${stockText}</td>
+            <td class="px-3 py-2.5 text-right font-extrabold text-stone-800">${item.unidades}</td>
+            <td class="px-3 py-2.5 text-right font-bold text-stone-700">${formatCLP(item.monto)}</td>
+            <td class="px-3 py-2.5 text-right">
+              <div class="font-black ${utilClass}">${formatCLP(item.utilidad)}</div>
+              <div class="text-[10px] font-bold text-stone-400">${item.margenPct}% mg.</div>
+            </td>
+            <td class="px-3 sm:px-4 py-2.5 text-right">${stockText}</td>
           </tr>`;
       })
       .join("");
   }
+
+  renderStockPredictor();
+  renderInventoryHealth();
 
   if (state.activeTab === "finanzas") {
     renderFinanceChart({
@@ -3600,6 +4010,9 @@ function bindEvents() {
     document.getElementById("prod-tipo-codigo").value = "QR";
     setLookupBanner("");
   });
+  document.getElementById("prod-costo").addEventListener("input", updateProductModalMarginPreview);
+  document.getElementById("prod-b2c").addEventListener("input", updateProductModalMarginPreview);
+  document.getElementById("prod-b2b").addEventListener("input", updateProductModalMarginPreview);
   document.getElementById("form-producto").addEventListener("submit", handleProductFormSubmit);
 
   // Form Movimiento Individual
@@ -3636,7 +4049,35 @@ function bindEvents() {
   });
   document.getElementById("btn-open-op-expense").addEventListener("click", () => openModal("modal-gasto-operativo"));
   document.getElementById("form-gasto-operativo").addEventListener("submit", handleOperationalExpenseSubmit);
+  document.getElementById("form-pe-meta").addEventListener("submit", handleSavePeMeta);
   document.getElementById("top-sellers-sort").addEventListener("change", renderFinances);
+
+  document.getElementById("btn-health-dormant").addEventListener("click", () => {
+    state.healthTab = "dormant";
+    document.getElementById("btn-health-dormant").className = "px-2.5 py-1 rounded-lg bg-white text-stone-900 shadow-xs";
+    document.getElementById("btn-health-margin").className = "px-2.5 py-1 rounded-lg text-stone-500 hover:text-stone-800";
+    renderInventoryHealth();
+  });
+  document.getElementById("btn-health-margin").addEventListener("click", () => {
+    state.healthTab = "margin";
+    document.getElementById("btn-health-margin").className = "px-2.5 py-1 rounded-lg bg-white text-stone-900 shadow-xs";
+    document.getElementById("btn-health-dormant").className = "px-2.5 py-1 rounded-lg text-stone-500 hover:text-stone-800";
+    renderInventoryHealth();
+  });
+
+  document.getElementById("stock-predictor-list").addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-predict-restock]");
+    if (!btn) return;
+    const prod = state.productsMap.get(btn.dataset.predictRestock);
+    if (prod) openMovementModal("ENTRADA_STOCK", prod);
+  });
+
+  document.getElementById("inventory-health-list").addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-health-edit]");
+    if (!btn) return;
+    const prod = state.productsMap.get(btn.dataset.healthEdit);
+    if (prod) openProductModal(prod);
+  });
 
   document.getElementById("btn-chart-daily").addEventListener("click", () => {
     state.chartMode = "daily";
