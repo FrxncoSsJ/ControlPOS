@@ -112,6 +112,8 @@ const state = {
   // Estado del escáner
   html5QrCode: null,
   scannerRunning: false,
+  availableCameras: [],
+  currentCameraIndex: 0,
   torchOn: false,
   lastScanCode: "",
   lastScanTime: 0,
@@ -1233,64 +1235,201 @@ function getSupportedFormats() {
   ];
 }
 
-async function startScanner() {
+function showScannerError(msg = "") {
+  const banner = document.getElementById("scanner-error-banner");
+  if (!banner) return;
+  if (msg) {
+    banner.textContent = msg;
+    banner.classList.remove("hidden");
+  } else {
+    banner.classList.add("hidden");
+  }
+}
+
+function createScannerInstance() {
+  return new Html5Qrcode("scanner-reader", {
+    formatsToSupport: getSupportedFormats(),
+    useBarCodeDetectorIfSupported: true,
+    verbose: false,
+  });
+}
+
+function pickBestCameraIndex(cameras) {
+  if (!Array.isArray(cameras) || cameras.length === 0) return 0;
+  // Priorizar cámara trasera principal en teléfonos (evitando ultra-gran angular si hay otra)
+  const backIdx = cameras.findIndex((c) => {
+    const lbl = (c.label || "").toLowerCase();
+    return (
+      (lbl.includes("back") || lbl.includes("rear") || lbl.includes("trasera") || lbl.includes("environment")) &&
+      !lbl.includes("wide") &&
+      !lbl.includes("ultra")
+    );
+  });
+  if (backIdx !== -1) return backIdx;
+
+  const anyBack = cameras.findIndex((c) => {
+    const lbl = (c.label || "").toLowerCase();
+    return lbl.includes("back") || lbl.includes("rear") || lbl.includes("trasera") || lbl.includes("environment");
+  });
+  if (anyBack !== -1) return anyBack;
+
+  // En móviles sin etiquetas aún, suele ser la última cámara; en PC con 1 cámara es 0
+  return cameras.length > 1 ? cameras.length - 1 : 0;
+}
+
+async function startScanner(explicitCameraId = null) {
   if (typeof Html5Qrcode === "undefined") {
-    showToast("La librería del escáner aún está cargando. Reintenta.", "warning");
+    showScannerError("La librería del escáner no alcanzó a cargar. Recarga la página con internet.");
+    showToast("Librería del escáner aún cargando. Reintenta.", "warning");
     return;
   }
 
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    showScannerError(
+      "Este navegador no permite acceso a la cámara aquí. Asegúrate de abrir la app por HTTPS (ej. GitHub Pages) en Chrome o Safari."
+    );
+    return;
+  }
+
+  showScannerError("");
   const wrapper = document.getElementById("scanner-viewport-wrapper");
   const btn = document.getElementById("btn-toggle-scanner");
   const label = document.getElementById("btn-scanner-label");
+  const switchBtn = document.getElementById("btn-switch-camera");
 
   wrapper.classList.remove("hidden");
   btn.disabled = true;
   label.textContent = "Iniciando cámara...";
 
   try {
-    if (!state.html5QrCode) {
-      state.html5QrCode = new Html5Qrcode("scanner-reader", {
-        formatsToSupport: getSupportedFormats(),
-        useBarCodeDetectorIfSupported: true,
-        verbose: false,
-      });
+    // Limpiar instancia previa si existía para evitar estados corruptos
+    if (state.html5QrCode) {
+      try {
+        if (state.scannerRunning) await state.html5QrCode.stop();
+        state.html5QrCode.clear();
+      } catch (_) {}
+    }
+    state.html5QrCode = createScannerInstance();
+
+    // Detectar cámaras disponibles (funciona en Android, iOS y webcams de PC)
+    let cameraTarget = explicitCameraId;
+    if (!cameraTarget) {
+      try {
+        const cameras = await Html5Qrcode.getCameras();
+        if (cameras && cameras.length > 0) {
+          state.availableCameras = cameras;
+          if (state.currentCameraIndex >= cameras.length) {
+            state.currentCameraIndex = pickBestCameraIndex(cameras);
+          } else if (state.currentCameraIndex === 0 && cameras.length > 1) {
+            state.currentCameraIndex = pickBestCameraIndex(cameras);
+          }
+          cameraTarget = cameras[state.currentCameraIndex].id;
+        }
+      } catch (_) {
+        // Si getCameras falla antes del permiso, usamos facingMode flexible
+      }
     }
 
+    // Recuadro ancho optimizado para códigos de barras lineales (EAN-13, CODE-128) y QR
     const qrboxFunction = (viewfinderWidth, viewfinderHeight) => {
-      const width = Math.min(Math.floor(viewfinderWidth * 0.88), 340);
-      const height = Math.min(Math.floor(viewfinderHeight * 0.5), 165);
-      return { width: Math.max(width, 200), height: Math.max(height, 110) };
+      const w = Math.max(200, Math.min(Math.floor(viewfinderWidth * 0.85), 340));
+      const h = Math.max(110, Math.min(Math.floor(viewfinderHeight * 0.52), 180));
+      return { width: w, height: h };
     };
 
-    const baseConfig = { fps: 12, qrbox: qrboxFunction, aspectRatio: 1.333, disableFlip: false };
-    const highSpecConfig = {
-      ...baseConfig,
-      videoConstraints: {
-        facingMode: { exact: "environment" },
-        width: { ideal: 1280 },
-        height: { ideal: 720 },
-        advanced: [{ focusMode: "continuous" }],
-      },
+    const scanConfig = {
+      fps: 15,
+      qrbox: qrboxFunction,
+      disableFlip: false,
     };
 
-    try {
-      await state.html5QrCode.start({ facingMode: "environment" }, highSpecConfig, onCodeScanned, () => {});
-    } catch (_) {
-      await state.html5QrCode.start({ facingMode: "environment" }, baseConfig, onCodeScanned, () => {});
+    if (cameraTarget) {
+      await state.html5QrCode.start(cameraTarget, scanConfig, onCodeScanned, () => {});
+    } else {
+      try {
+        await state.html5QrCode.start({ facingMode: "environment" }, scanConfig, onCodeScanned, () => {});
+      } catch (_) {
+        // Último fallback universal (ej. webcam frontal de PC/notebook)
+        await state.html5QrCode.start({ facingMode: "user" }, scanConfig, onCodeScanned, () => {});
+      }
+      // Refrescar lista de cámaras una vez concedido el permiso
+      try {
+        const cams = await Html5Qrcode.getCameras();
+        if (cams && cams.length > 0) state.availableCameras = cams;
+      } catch (_) {}
     }
 
     state.scannerRunning = true;
     btn.classList.remove("bg-teal-700", "hover:bg-teal-800");
     btn.classList.add("bg-rose-600", "hover:bg-rose-700");
     label.textContent = "Detener Cámara";
+    switchBtn.classList.toggle("hidden", state.availableCameras.length <= 1);
+
+    // Aplicar enfoque continuo de forma segura después de iniciar (sin romper Safari/PC)
+    try {
+      const caps = state.html5QrCode.getRunningTrackCapabilities?.();
+      if (caps?.focusMode && Array.isArray(caps.focusMode) && caps.focusMode.includes("continuous")) {
+        await state.html5QrCode.applyVideoConstraints({ advanced: [{ focusMode: "continuous" }] });
+      }
+    } catch (_) {}
+
     checkTorchCapability();
   } catch (err) {
     console.error("Error cámara:", err);
+    state.scannerRunning = false;
     wrapper.classList.add("hidden");
+    switchBtn.classList.add("hidden");
     label.textContent = "Escanear Código (Barras / QR)";
-    showToast("No se pudo abrir la cámara. Verifica permisos HTTPS o usa ingreso manual.", "error");
+
+    const msg = String(err?.message || err || "");
+    if (msg.toLowerCase().includes("permission") || msg.toLowerCase().includes("notallowed")) {
+      showScannerError(
+        "Permiso de cámara denegado. Toca el ícono de candado/configuración en la barra del navegador → Permitir Cámara, o usa el botón '📷 Foto'."
+      );
+    } else if (msg.toLowerCase().includes("notfound") || msg.toLowerCase().includes("no camera")) {
+      showScannerError(
+        "No se detectó cámara en este equipo. Puedes usar el botón '📷 Foto', escribir el código o usar una pistola USB/Bluetooth."
+      );
+    } else if (msg.toLowerCase().includes("notreadable") || msg.toLowerCase().includes("in use")) {
+      showScannerError("La cámara está siendo usada por otra aplicación. Ciérrala e intenta nuevamente.");
+    } else {
+      showScannerError(
+        `No se pudo iniciar la cámara en vivo (${msg || "error desconocido"}). Prueba el botón '📷 Foto' o cambia de lente.`
+      );
+    }
+    showToast("No se pudo abrir la cámara en vivo. Puedes usar '📷 Foto'.", "error");
   } finally {
     btn.disabled = false;
+  }
+}
+
+async function switchCamera() {
+  if (state.availableCameras.length <= 1) return;
+  state.currentCameraIndex = (state.currentCameraIndex + 1) % state.availableCameras.length;
+  const nextCam = state.availableCameras[state.currentCameraIndex];
+  showToast(`Cambiando a: ${nextCam.label || `Cámara ${state.currentCameraIndex + 1}`}`, "info");
+  await startScanner(nextCam.id);
+}
+
+async function scanFromPhotoFile(file) {
+  if (!file || typeof Html5Qrcode === "undefined") return;
+  showScannerError("");
+  try {
+    if (state.scannerRunning) await stopScanner();
+    const photoScanner = createScannerInstance();
+    const result = await photoScanner.scanFileV2(file, false);
+    photoScanner.clear();
+    const decodedText = result?.decodedText || "";
+    const formatName = result?.result?.format?.formatName || "";
+    if (decodedText) {
+      processScannedCode(decodedText, formatName);
+    } else {
+      showToast("No se encontró un código legible en la foto.", "warning");
+    }
+  } catch (err) {
+    console.warn("Error leyendo foto:", err);
+    playBeep("error");
+    showToast("No se pudo leer ningún código de barras/QR en esa foto. Acércalo y enfoca bien.", "warning");
   }
 }
 
@@ -1299,6 +1438,7 @@ async function stopScanner() {
   const btn = document.getElementById("btn-toggle-scanner");
   const label = document.getElementById("btn-scanner-label");
   const torchBtn = document.getElementById("btn-torch");
+  const switchBtn = document.getElementById("btn-switch-camera");
 
   if (state.html5QrCode && state.scannerRunning) {
     try {
@@ -1309,6 +1449,7 @@ async function stopScanner() {
   state.torchOn = false;
   wrapper.classList.add("hidden");
   torchBtn.classList.add("hidden");
+  switchBtn.classList.add("hidden");
   btn.classList.remove("bg-rose-600", "hover:bg-rose-700");
   btn.classList.add("bg-teal-700", "hover:bg-teal-800");
   label.textContent = "Escanear Código (Barras / QR)";
@@ -1564,14 +1705,160 @@ function renderInventory() {
     .join("");
 }
 
+function setLookupBanner(status, message = "") {
+  const banner = document.getElementById("prod-lookup-status");
+  if (!banner) return;
+  if (!status || !message) {
+    banner.classList.add("hidden");
+    return;
+  }
+  const styles = {
+    loading: "bg-amber-50 border border-amber-200 text-amber-900",
+    found: "bg-teal-50 border border-teal-200 text-teal-900",
+    notfound: "bg-sand border border-stone-200 text-stone-600",
+  };
+  banner.className = `p-2.5 rounded-xl text-xs font-semibold flex items-center gap-2 ${styles[status] || styles.notfound}`;
+  banner.textContent = message;
+  banner.classList.remove("hidden");
+}
+
+function guessCategoryFromText(text = "") {
+  const t = text.toLowerCase();
+  if (/(bebida|cola|agua|jugo|néctar|cerveza|café|té|leche|drink|beverage|soda)/.test(t)) return "Bebidas";
+  if (/(snack|papa|galleta|chocolate|dulce|pan|empanada|comida|food|cookie|chips)/.test(t)) return "Comida";
+  if (/(cuaderno|libro|lápiz|lapiz|pluma|carpeta|agenda|tijera|pegamento|papel|destacador|marcador|regla|goma|estuche|escolar)/.test(t)) return "Librería";
+  if (/(arroz|fideo|aceite|azúcar|sal|harina|conserva|abarrote)/.test(t)) return "Abarrotes";
+  return "Artículos";
+}
+
+async function lookupProductInPublicCatalogs(code) {
+  const clean = String(code || "").replace(/\D/g, "");
+  if (clean.length < 8 || clean.length > 14 || !navigator.onLine) return null;
+
+  const fetchJsonWithTimeout = async (url, ms = 4500) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), ms);
+    try {
+      const res = await fetch(url, { signal: controller.signal });
+      if (!res.ok) return null;
+      return await res.json();
+    } catch (_) {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  // 1) Libros por ISBN-13 (978 / 979) -> Google Books + Open Library
+  if (clean.length === 13 && (clean.startsWith("978") || clean.startsWith("979"))) {
+    const gb = await fetchJsonWithTimeout(`https://www.googleapis.com/books/v1/volumes?q=isbn:${clean}`);
+    const info = gb?.items?.[0]?.volumeInfo;
+    if (info?.title) {
+      const author = info.authors?.[0] ? ` — ${info.authors[0]}` : "";
+      return {
+        nombre: `${info.title}${author}`.slice(0, 150),
+        categoria: "Librería",
+        fuente: "Google Books",
+      };
+    }
+
+    const ol = await fetchJsonWithTimeout(
+      `https://openlibrary.org/api/books?bibkeys=ISBN:${clean}&format=json&jscmd=data`
+    );
+    const book = ol?.[`ISBN:${clean}`];
+    if (book?.title) {
+      const author = book.authors?.[0]?.name ? ` — ${book.authors[0].name}` : "";
+      return {
+        nombre: `${book.title}${author}`.slice(0, 150),
+        categoria: "Librería",
+        fuente: "Open Library",
+      };
+    }
+  }
+
+  // 2) Bebidas, snacks y abarrotes -> Open Food Facts (muy bueno con códigos 780 de Chile)
+  const off = await fetchJsonWithTimeout(
+    `https://world.openfoodfacts.org/api/v2/product/${clean}.json?fields=product_name,product_name_es,brands,quantity,categories`
+  );
+  if (off?.status === 1 && off.product) {
+    const p = off.product;
+    const baseName = (p.product_name_es || p.product_name || "").trim();
+    const brand = (p.brands || "").split(",")[0].trim();
+    const qty = (p.quantity || "").trim();
+    const parts = [];
+    if (baseName) parts.push(baseName);
+    if (brand && !baseName.toLowerCase().includes(brand.toLowerCase())) parts.push(brand);
+    if (qty && !baseName.toLowerCase().includes(qty.toLowerCase())) parts.push(qty);
+    if (parts.length > 0) {
+      return {
+        nombre: parts.join(" ").slice(0, 150),
+        categoria: guessCategoryFromText(`${baseName} ${p.categories || ""}`),
+        fuente: "Open Food Facts",
+      };
+    }
+  }
+
+  // 3) Productos generales / papelería -> Open Products Facts
+  const opf = await fetchJsonWithTimeout(
+    `https://world.openproductsfacts.org/api/v2/product/${clean}.json?fields=product_name,brands,quantity,categories`
+  );
+  if (opf?.status === 1 && opf.product) {
+    const p = opf.product;
+    const baseName = (p.product_name || "").trim();
+    const brand = (p.brands || "").split(",")[0].trim();
+    const qty = (p.quantity || "").trim();
+    const parts = [baseName, brand && !baseName.toLowerCase().includes(brand.toLowerCase()) ? brand : "", qty].filter(Boolean);
+    if (parts.length > 0) {
+      return {
+        nombre: parts.join(" ").slice(0, 150),
+        categoria: guessCategoryFromText(`${baseName} ${p.categories || ""}`),
+        fuente: "Open Products Facts",
+      };
+    }
+  }
+
+  return null;
+}
+
+async function triggerProductLookup(code) {
+  const clean = sanitizeCode(code);
+  if (!clean || !/^\d{8,14}$/.test(clean)) {
+    setLookupBanner("notfound", "Ingresa un código de barras numérico (8 a 14 dígitos) para buscarlo en catálogos públicos.");
+    return;
+  }
+
+  setLookupBanner("loading", "🔍 Buscando producto automáticamente en catálogos globales (Libros, Bebidas, Productos)...");
+  const result = await lookupProductInPublicCatalogs(clean);
+
+  // Asegurar que seguimos en el mismo código
+  if (sanitizeCode(document.getElementById("prod-codigo").value) !== clean) return;
+
+  if (result) {
+    const nameInput = document.getElementById("prod-nombre");
+    if (!nameInput.value.trim()) {
+      nameInput.value = result.nombre;
+    }
+    document.getElementById("prod-categoria").value = result.categoria;
+    setLookupBanner("found", `✅ Encontrado en ${result.fuente}: "${result.nombre}". Solo falta poner tu stock y precios CLP.`);
+    playBeep("success");
+  } else {
+    setLookupBanner(
+      "notfound",
+      "ℹ️ No aparece en catálogos públicos. Escribe el nombre una sola vez y quedará guardado para siempre en tu inventario."
+    );
+  }
+}
+
 function openProductModal(product = null, opts = {}) {
   const isEdit = Boolean(product);
   document.getElementById("prod-is-edit").value = isEdit ? "true" : "false";
+  setLookupBanner("");
 
   const titleEl = document.getElementById("modal-prod-title");
   const subEl = document.getElementById("modal-prod-subtitle");
   const codeInput = document.getElementById("prod-codigo");
   const genBtn = document.getElementById("btn-gen-code");
+  const lookupBtn = document.getElementById("btn-lookup-barcode");
 
   if (isEdit) {
     titleEl.textContent = "Editar Producto";
@@ -1580,6 +1867,7 @@ function openProductModal(product = null, opts = {}) {
     codeInput.readOnly = true;
     codeInput.classList.add("bg-stone-100", "text-stone-500");
     genBtn.classList.add("hidden");
+    lookupBtn.classList.add("hidden");
 
     document.getElementById("prod-tipo-codigo").value = product.tipoCodigo || "BARRAS";
     document.getElementById("prod-nombre").value = product.nombre || "";
@@ -1592,13 +1880,14 @@ function openProductModal(product = null, opts = {}) {
   } else {
     titleEl.textContent = opts.detectedNew ? "✨ Producto Nuevo Detectado" : "Nuevo Producto";
     subEl.textContent = opts.detectedNew
-      ? "Código leído automáticamente. Completa nombre, stock y precios."
+      ? "Código leído automáticamente. Buscamos su nombre por ti; agrega stock y precios."
       : "Ingresa o genera un código para agregar al inventario.";
 
     codeInput.value = opts.prefillCode || "";
     codeInput.readOnly = false;
     codeInput.classList.remove("bg-stone-100", "text-stone-500");
     genBtn.classList.remove("hidden");
+    lookupBtn.classList.remove("hidden");
 
     document.getElementById("prod-tipo-codigo").value = opts.prefillType || "BARRAS";
     document.getElementById("prod-nombre").value = "";
@@ -1614,6 +1903,11 @@ function openProductModal(product = null, opts = {}) {
   setTimeout(() => {
     (opts.prefillCode ? document.getElementById("prod-nombre") : codeInput).focus();
   }, 80);
+
+  // Autocompletar nombre automáticamente si es un código de barras comercial nuevo
+  if (!isEdit && opts.prefillCode && /^\d{8,14}$/.test(opts.prefillCode)) {
+    triggerProductLookup(opts.prefillCode);
+  }
 }
 
 async function handleProductFormSubmit(e) {
@@ -2552,12 +2846,20 @@ function bindEvents() {
     );
   });
 
-  // Escáner & Manual Input
+  // Escáner, Cambio de Lente, Foto & Manual Input
   document.getElementById("btn-toggle-scanner").addEventListener("click", () => {
     if (state.scannerRunning) stopScanner();
     else startScanner();
   });
+  document.getElementById("btn-switch-camera").addEventListener("click", switchCamera);
   document.getElementById("btn-torch").addEventListener("click", toggleTorch);
+  const photoInput = document.getElementById("input-scan-photo");
+  document.getElementById("btn-scan-photo").addEventListener("click", () => photoInput.click());
+  photoInput.addEventListener("change", async (e) => {
+    const file = e.target.files?.[0];
+    if (file) await scanFromPhotoFile(file);
+    photoInput.value = "";
+  });
 
   const manualInput = document.getElementById("input-manual-code");
   const clearManual = document.getElementById("btn-clear-manual");
@@ -2683,10 +2985,14 @@ function bindEvents() {
   });
 
   // Form Producto
+  document.getElementById("btn-lookup-barcode").addEventListener("click", () => {
+    triggerProductLookup(document.getElementById("prod-codigo").value);
+  });
   document.getElementById("btn-gen-code").addEventListener("click", () => {
     const rand = Math.random().toString(36).substring(2, 7).toUpperCase();
     document.getElementById("prod-codigo").value = `QR-${rand}`;
     document.getElementById("prod-tipo-codigo").value = "QR";
+    setLookupBanner("");
   });
   document.getElementById("form-producto").addEventListener("submit", handleProductFormSubmit);
 

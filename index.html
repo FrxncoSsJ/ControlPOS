@@ -48,7 +48,7 @@
   <link rel="stylesheet" href="./styles.css" />
 
   <!-- External Libraries via CDN -->
-  <script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js" defer></script>
+  <script src="https://cdn.jsdelivr.net/npm/html5-qrcode@2.3.8/html5-qrcode.min.js" defer></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js" defer></script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js" defer></script>
 </head>
@@ -224,6 +224,10 @@
                 <span class="text-[11px] font-extrabold text-amber-900">Escaneo → Carrito</span>
               </label>
 
+              <button id="btn-switch-camera" type="button" class="hidden px-2.5 py-1.5 rounded-xl bg-sand text-stone-800 text-xs font-bold hover:bg-stone-200 transition" title="Cambiar entre cámara trasera/frontal u otro lente">
+                🔄 Lente
+              </button>
+
               <button id="btn-torch" type="button" class="hidden px-2.5 py-1.5 rounded-xl bg-amber-100 text-amber-900 text-xs font-bold hover:bg-amber-200 transition">
                 🔦 Luz
               </button>
@@ -231,6 +235,9 @@
           </div>
 
           <div class="p-4 sm:p-5 space-y-3.5">
+            <!-- Diagnostic / Error Banner for Camera -->
+            <div id="scanner-error-banner" class="hidden p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-semibold"></div>
+
             <!-- Camera Viewport -->
             <div id="scanner-viewport-wrapper" class="hidden relative rounded-2xl overflow-hidden bg-pine-950 border border-pine-800">
               <div id="scanner-reader" class="w-full min-h-[240px]"></div>
@@ -239,20 +246,28 @@
               </div>
               <div class="absolute bottom-2.5 inset-x-0 text-center pointer-events-none">
                 <span class="inline-block bg-pine-950/80 backdrop-blur-sm text-paper text-[11px] font-semibold px-3 py-1 rounded-full">
-                  Apunta horizontalmente al código de barras o QR
+                  Mantén el código a 12-18 cm con buena luz
                 </span>
               </div>
             </div>
 
-            <!-- Main Scanner Button -->
-            <button id="btn-toggle-scanner" type="button"
-              class="w-full py-4 px-4 rounded-2xl bg-teal-700 hover:bg-teal-800 active:scale-[0.99] text-white font-extrabold text-base shadow-sm flex items-center justify-center gap-2.5 transition">
-              <svg class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.2">
-                <path stroke-linecap="round" stroke-linejoin="round" d="M3 9a2 2 0 012-2h.93a2 2 0 001.664-.89l.812-1.22A2 2 0 0110.07 4h3.86a2 2 0 011.664.89l.812 1.22A2 2 0 0018.07 7H19a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2V9z"/>
-                <path stroke-linecap="round" stroke-linejoin="round" d="M15 13a3 3 0 11-6 0 3 3 0 016 0z"/>
-              </svg>
-              <span id="btn-scanner-label">Escanear Código (Barras / QR)</span>
-            </button>
+            <!-- Main Scanner Buttons (Live Camera + Photo Fallback) -->
+            <div class="flex gap-2">
+              <button id="btn-toggle-scanner" type="button"
+                class="flex-1 py-4 px-4 rounded-2xl bg-teal-700 hover:bg-teal-800 active:scale-[0.99] text-white font-extrabold text-sm sm:text-base shadow-sm flex items-center justify-center gap-2 transition">
+                <svg class="w-5 h-5 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.2">
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M3 9a2 2 0 012-2h.93a2 2 0 001.664-.89l.812-1.22A2 2 0 0110.07 4h3.86a2 2 0 011.664.89l.812 1.22A2 2 0 0018.07 7H19a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2V9z"/>
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M15 13a3 3 0 11-6 0 3 3 0 016 0z"/>
+                </svg>
+                <span id="btn-scanner-label">Escanear Código (Barras / QR)</span>
+              </button>
+
+              <button id="btn-scan-photo" type="button" title="Tomar o subir foto del código de barras/QR"
+                class="px-3.5 py-4 rounded-2xl bg-sand hover:bg-stone-200 border border-stone-300 text-stone-800 font-extrabold text-xs sm:text-sm shrink-0 flex items-center justify-center gap-1.5 transition">
+                <span>📷</span><span class="hidden sm:inline">Foto</span>
+              </button>
+              <input id="input-scan-photo" type="file" accept="image/*" capture="environment" class="hidden" />
+            </div>
 
             <!-- Manual / USB or Bluetooth Barcode Gun Input -->
             <form id="form-manual-code" class="flex gap-2">
@@ -746,12 +761,19 @@
       <form id="form-producto" class="p-5 space-y-4">
         <input id="prod-is-edit" type="hidden" value="false" />
 
+        <!-- Auto-Lookup Status Banner -->
+        <div id="prod-lookup-status" class="hidden p-2.5 rounded-xl text-xs font-semibold flex items-center gap-2"></div>
+
         <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
           <div class="sm:col-span-2">
             <label for="prod-codigo" class="block text-xs font-bold text-stone-700 mb-1">Código (Barras o QR) *</label>
             <div class="flex gap-1.5">
               <input id="prod-codigo" type="text" required maxlength="100" placeholder="Ej. 7801610001622 o QR-001"
                 class="flex-1 px-3 py-2.5 rounded-xl border border-stone-300 font-mono text-sm focus:border-teal-600 outline-none" />
+              <button id="btn-lookup-barcode" type="button" title="Buscar nombre en catálogos públicos (libros, bebidas, productos)"
+                class="px-2.5 py-2 rounded-xl bg-teal-50 hover:bg-teal-100 border border-teal-200 text-teal-900 text-xs font-bold shrink-0">
+                🔍
+              </button>
               <button id="btn-gen-code" type="button" title="Auto-generar código QR interno"
                 class="px-2.5 py-2 rounded-xl bg-sand hover:bg-stone-200 text-stone-800 text-xs font-bold shrink-0">
                 ⚡ Auto QR
