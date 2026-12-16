@@ -23,6 +23,8 @@ import {
   runTransaction,
   writeBatch,
   increment,
+  arrayUnion,
+  arrayRemove,
   serverTimestamp,
 } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
 import {
@@ -93,7 +95,11 @@ const state = {
 
   // Datos sincronizados en tiempo real desde Firestore
   productsMap: new Map(),
+  aliasToMainMap: new Map(), // codigoAlternativo -> codigoPrincipal
   productsList: [],
+  lastProductTemplate: (() => {
+    try { return JSON.parse(localStorage.getItem("controlpos_last_prod_tpl") || "null"); } catch (_) { return null; }
+  })(),
   servicesList: [],
   dailyCaja: null, // { fondoInicial, efectivoContado, arqueoCerrado, nota }
   financeConfig: { gastosFijosMeta: 0, margenAlertaPct: 15 },
@@ -762,10 +768,19 @@ function startRealtimeListeners() {
     (snapshot) => {
       updateSnapshotSyncBadge(snapshot);
       state.productsMap.clear();
+      state.aliasToMainMap.clear();
       const list = [];
       snapshot.forEach((docSnap) => {
         const data = { id: docSnap.id, ...docSnap.data() };
         state.productsMap.set(docSnap.id, data);
+        if (Array.isArray(data.codigosAlternativos)) {
+          data.codigosAlternativos.forEach((alt) => {
+            const cleanAlt = sanitizeCode(alt);
+            if (cleanAlt && cleanAlt !== docSnap.id) {
+              state.aliasToMainMap.set(cleanAlt, docSnap.id);
+            }
+          });
+        }
         list.push(data);
       });
       list.sort((a, b) => (a.nombre || "").localeCompare(b.nombre || "", "es-CL"));
@@ -774,6 +789,16 @@ function startRealtimeListeners() {
       renderInventory();
       if (state.selectedProductCode && state.productsMap.has(state.selectedProductCode)) {
         renderScannedProductCard(state.productsMap.get(state.selectedProductCode));
+      }
+      // Si el modal de edición está abierto en este producto, refrescar sus códigos vinculados
+      if (
+        !document.getElementById("modal-producto").classList.contains("hidden") &&
+        document.getElementById("prod-is-edit").value === "true"
+      ) {
+        const editingCode = document.getElementById("prod-codigo").value;
+        if (state.productsMap.has(editingCode)) {
+          renderProductAliasesList(state.productsMap.get(editingCode));
+        }
       }
       renderCart();
       renderFinances();
@@ -2015,11 +2040,20 @@ function onCodeScanned(decodedText, formatName = "") {
   processScannedCode(code, formatName);
 }
 
+function findProductByAnyCode(rawCode) {
+  const code = sanitizeCode(rawCode);
+  if (!code) return null;
+  if (state.productsMap.has(code)) return state.productsMap.get(code);
+  const mainCode = state.aliasToMainMap.get(code);
+  if (mainCode && state.productsMap.has(mainCode)) return state.productsMap.get(mainCode);
+  return null;
+}
+
 async function processScannedCode(rawCode, formatName = "") {
   const code = sanitizeCode(rawCode);
   if (!code) return;
 
-  let product = state.productsMap.get(code);
+  let product = findProductByAnyCode(code);
   if (!product) {
     try {
       const snap = await getDoc(doc(db, "productos", code));
@@ -2061,9 +2095,15 @@ function renderScannedProductCard(product) {
   const stock = Number(product.stockActual) || 0;
   const min = Number(product.stockMinimo) || 0;
   const isLow = stock <= min;
+  const altCount = Array.isArray(product.codigosAlternativos) ? product.codigosAlternativos.length : 0;
 
   document.getElementById("sp-type-badge").textContent = product.tipoCodigo || "BARRAS";
   document.getElementById("sp-category").textContent = product.categoria || "Otros";
+  const aliasBadge = document.getElementById("sp-aliases-badge");
+  if (aliasBadge) {
+    aliasBadge.textContent = `🔗 +${altCount} cód.`;
+    aliasBadge.classList.toggle("hidden", altCount === 0);
+  }
   document.getElementById("sp-code").textContent = product.codigo || product.id;
   document.getElementById("sp-name").textContent = product.nombre || "Sin nombre";
   document.getElementById("sp-stock").textContent = stock;
@@ -2204,7 +2244,8 @@ function renderInventory() {
     if (stockFilter === "LOW_MARGIN" && !(mInfo.isLoss || mInfo.isLow)) return false;
     if (stockFilter === "DORMANT" && !(s > 0 && (!vel || vel.unidades === 0))) return false;
     if (search) {
-      const hay = `${p.nombre || ""} ${p.codigo || ""} ${p.categoria || ""}`.toLowerCase();
+      const alts = Array.isArray(p.codigosAlternativos) ? p.codigosAlternativos.join(" ") : "";
+      const hay = `${p.nombre || ""} ${p.codigo || ""} ${alts} ${p.categoria || ""}`.toLowerCase();
       if (!hay.includes(search)) return false;
     }
     return true;
@@ -2254,12 +2295,19 @@ function renderInventory() {
 
       const cardBorder = mInfo.isLoss || isOut ? "border-rose-300" : isLow || mInfo.isLow ? "border-amber-200" : "";
 
+      const altCount = Array.isArray(p.codigosAlternativos) ? p.codigosAlternativos.length : 0;
+      const aliasPill =
+        altCount > 0
+          ? `<span class="px-1.5 py-0.5 rounded text-[10px] font-extrabold bg-amber-100 text-amber-900">🔗 +${altCount} cód.</span>`
+          : "";
+
       return `
         <div class="warm-card rounded-2xl ${cardBorder} p-3.5 sm:p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div class="min-w-0 space-y-1.5">
             <div class="flex flex-wrap items-center gap-1.5">
               <span class="px-1.5 py-0.5 rounded text-[10px] font-extrabold ${p.tipoCodigo === "QR" ? "bg-amber-700 text-white" : "bg-pine-900 text-paper"}">${escapeHtml(p.tipoCodigo || "BARRAS")}</span>
               <span class="px-2 py-0.5 rounded text-[10px] font-bold bg-sand text-stone-700">${escapeHtml(p.categoria || "Otros")}</span>
+              ${aliasPill}
               <span class="font-mono text-[11px] text-stone-400">${escapeHtml(p.codigo)}</span>
             </div>
             <h3 class="font-extrabold text-stone-900 text-sm sm:text-base truncate">${escapeHtml(p.nombre)}</h3>
@@ -2446,6 +2494,145 @@ async function triggerProductLookup(code) {
   }
 }
 
+function populateLinkExistingSelect(filterText = "") {
+  const sel = document.getElementById("link-prod-select");
+  if (!sel) return;
+  const q = (filterText || "").trim().toLowerCase();
+  const matches = state.productsList.filter((p) => {
+    if (!q) return true;
+    return `${p.nombre || ""} ${p.categoria || ""} ${p.codigo || ""}`.toLowerCase().includes(q);
+  });
+
+  if (matches.length === 0) {
+    sel.innerHTML = `<option value="">Sin coincidencias...</option>`;
+    return;
+  }
+
+  sel.innerHTML = matches
+    .map(
+      (p) =>
+        `<option value="${escapeHtml(p.codigo)}">${escapeHtml(p.nombre)} — ${formatCLP(p.precioVentaB2C)} (Stock: ${p.stockActual})</option>`
+    )
+    .join("");
+}
+
+function renderProductAliasesList(product) {
+  const countEl = document.getElementById("prod-aliases-count");
+  const listEl = document.getElementById("prod-aliases-list");
+  if (!countEl || !listEl) return;
+
+  const aliases = Array.isArray(product?.codigosAlternativos) ? product.codigosAlternativos : [];
+  countEl.textContent = aliases.length;
+
+  if (aliases.length === 0) {
+    listEl.innerHTML = `<span class="text-[11px] text-stone-400">Ningún código alternativo vinculado aún.</span>`;
+    return;
+  }
+
+  listEl.innerHTML = aliases
+    .map(
+      (code) => `
+      <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white border border-stone-300 font-mono text-[11px] font-bold text-stone-800">
+        ${escapeHtml(code)}
+        <button type="button" data-remove-alias="${escapeHtml(code)}" class="text-rose-500 hover:text-rose-700 font-black">✕</button>
+      </span>`
+    )
+    .join("");
+}
+
+async function linkBarcodeToProduct(mainCode, rawNewCode) {
+  const newCode = sanitizeCode(rawNewCode);
+  if (!mainCode || !newCode) {
+    showToast("Ingresa un código válido para vincular.", "warning");
+    return false;
+  }
+  const targetProd = state.productsMap.get(mainCode);
+  if (!targetProd) {
+    showToast("Producto destino no encontrado.", "error");
+    return false;
+  }
+  const existingOwner = findProductByAnyCode(newCode);
+  if (existingOwner) {
+    showToast(`El código ${newCode} ya pertenece a "${existingOwner.nombre}".`, "warning");
+    return false;
+  }
+  const currentAlts = Array.isArray(targetProd.codigosAlternativos) ? targetProd.codigosAlternativos : [];
+  if (currentAlts.length >= 100) {
+    showToast("Máximo de 100 códigos vinculados alcanzado para este producto.", "warning");
+    return false;
+  }
+
+  try {
+    await updateDoc(doc(db, "productos", mainCode), {
+      codigosAlternativos: arrayUnion(newCode),
+      updatedAt: serverTimestamp(),
+    });
+    playBeep("success");
+    vibrateFeedback(80);
+    return true;
+  } catch (err) {
+    handleFirestoreError("vincular-codigo", err);
+    return false;
+  }
+}
+
+async function handleLinkCodeToExisting() {
+  const newCode = sanitizeCode(document.getElementById("prod-codigo").value);
+  const targetMainCode = document.getElementById("link-prod-select").value;
+  if (!targetMainCode) {
+    showToast("Selecciona el producto existente al que quieres vincular este código.", "warning");
+    return;
+  }
+  const targetProd = state.productsMap.get(targetMainCode);
+  const ok = await linkBarcodeToProduct(targetMainCode, newCode);
+  if (!ok) return;
+
+  closeModal("modal-producto");
+  showToast(`🔗 Código vinculado a "${targetProd.nombre}". ¡Ya lo reconoce al instante!`);
+
+  state.selectedProductCode = targetMainCode;
+  renderScannedProductCard(targetProd);
+  if (state.autoCartMode) {
+    addToCart(targetProd, 1);
+  }
+}
+
+async function handleAddManualAlias() {
+  const mainCode = document.getElementById("prod-codigo").value;
+  const input = document.getElementById("prod-add-alias-input");
+  const ok = await linkBarcodeToProduct(mainCode, input.value);
+  if (ok) {
+    input.value = "";
+    showToast("Código alternativo vinculado correctamente.");
+  }
+}
+
+async function handleRemoveAlias(aliasCode) {
+  const mainCode = document.getElementById("prod-codigo").value;
+  if (!mainCode || !aliasCode) return;
+  try {
+    await updateDoc(doc(db, "productos", mainCode), {
+      codigosAlternativos: arrayRemove(aliasCode),
+      updatedAt: serverTimestamp(),
+    });
+    showToast(`Código ${aliasCode} desvinculado.`, "info");
+  } catch (err) {
+    handleFirestoreError("desvincular-codigo", err);
+  }
+}
+
+function applyLastProductTemplate() {
+  const tpl = state.lastProductTemplate;
+  if (!tpl) return;
+  document.getElementById("prod-categoria").value = tpl.categoria || "Librería";
+  document.getElementById("prod-stock-min").value = Number(tpl.stockMinimo) || 5;
+  document.getElementById("prod-costo").value = Number(tpl.precioCosto) || 0;
+  document.getElementById("prod-b2c").value = Number(tpl.precioVentaB2C) || 0;
+  document.getElementById("prod-b2b").value = Number(tpl.precioVentaB2B) || 0;
+  updateProductModalMarginPreview();
+  showToast("Precios y categoría repetidos del producto anterior.", "info");
+}
+
 function openProductModal(product = null, opts = {}) {
   const isEdit = Boolean(product);
   document.getElementById("prod-is-edit").value = isEdit ? "true" : "false";
@@ -2456,6 +2643,9 @@ function openProductModal(product = null, opts = {}) {
   const codeInput = document.getElementById("prod-codigo");
   const genBtn = document.getElementById("btn-gen-code");
   const lookupBtn = document.getElementById("btn-lookup-barcode");
+  const linkBox = document.getElementById("link-existing-box");
+  const aliasesSec = document.getElementById("prod-aliases-section");
+  const repeatWrap = document.getElementById("prod-repeat-wrap");
 
   if (isEdit) {
     titleEl.textContent = "Editar Producto";
@@ -2465,6 +2655,11 @@ function openProductModal(product = null, opts = {}) {
     codeInput.classList.add("bg-stone-100", "text-stone-500");
     genBtn.classList.add("hidden");
     lookupBtn.classList.add("hidden");
+    linkBox.classList.add("hidden");
+    repeatWrap.classList.add("hidden");
+    aliasesSec.classList.remove("hidden");
+    document.getElementById("prod-add-alias-input").value = "";
+    renderProductAliasesList(product);
 
     document.getElementById("prod-tipo-codigo").value = product.tipoCodigo || "BARRAS";
     document.getElementById("prod-nombre").value = product.nombre || "";
@@ -2477,7 +2672,7 @@ function openProductModal(product = null, opts = {}) {
   } else {
     titleEl.textContent = opts.detectedNew ? "✨ Producto Nuevo Detectado" : "Nuevo Producto";
     subEl.textContent = opts.detectedNew
-      ? "Código leído automáticamente. Buscamos su nombre por ti; agrega stock y precios."
+      ? "Vincúlalo a un producto existente arriba o créalo como producto nuevo."
       : "Ingresa o genera un código para agregar al inventario.";
 
     codeInput.value = opts.prefillCode || "";
@@ -2485,6 +2680,25 @@ function openProductModal(product = null, opts = {}) {
     codeInput.classList.remove("bg-stone-100", "text-stone-500");
     genBtn.classList.remove("hidden");
     lookupBtn.classList.remove("hidden");
+    aliasesSec.classList.add("hidden");
+
+    // Mostrar bloque "Vincular a producto existente" si ya hay productos en el inventario
+    if (state.productsList.length > 0) {
+      linkBox.classList.remove("hidden");
+      document.getElementById("link-prod-search").value = "";
+      populateLinkExistingSelect("");
+    } else {
+      linkBox.classList.add("hidden");
+    }
+
+    // Mostrar botón "Repetir último precio/categoría" si hay plantilla previa
+    if (state.lastProductTemplate) {
+      repeatWrap.classList.remove("hidden");
+      const t = state.lastProductTemplate;
+      document.getElementById("prod-repeat-summary").textContent = `Último: ${t.categoria} · B2C ${formatCLP(t.precioVentaB2C)}`;
+    } else {
+      repeatWrap.classList.add("hidden");
+    }
 
     document.getElementById("prod-tipo-codigo").value = opts.prefillType || "BARRAS";
     document.getElementById("prod-nombre").value = "";
@@ -2527,8 +2741,9 @@ async function handleProductFormSubmit(e) {
     showToast("Código y nombre son obligatorios.", "warning");
     return;
   }
-  if (!isEdit && state.productsMap.has(codigo)) {
-    showToast("Ya existe un producto con este código. Edítalo desde Inventario.", "warning");
+  const dupOwner = findProductByAnyCode(codigo);
+  if (!isEdit && dupOwner) {
+    showToast(`Este código ya pertenece a "${dupOwner.nombre}".`, "warning");
     return;
   }
 
@@ -2547,6 +2762,13 @@ async function handleProductFormSubmit(e) {
 
   try {
     await setDoc(doc(db, "productos", codigo), payload, { merge: isEdit });
+
+    // Guardar plantilla para repetir rápido en el siguiente producto
+    state.lastProductTemplate = { categoria, stockMinimo, precioCosto, precioVentaB2C, precioVentaB2B };
+    try {
+      localStorage.setItem("controlpos_last_prod_tpl", JSON.stringify(state.lastProductTemplate));
+    } catch (_) {}
+
     closeModal("modal-producto");
     playBeep("success");
     showToast(isEdit ? "Producto actualizado en tiempo real." : `Producto "${nombre}" registrado.`);
@@ -4000,7 +4222,17 @@ function bindEvents() {
     }
   });
 
-  // Form Producto
+  // Form Producto, Vincular Códigos Alternativos & Plantilla Rápida
+  document.getElementById("link-prod-search").addEventListener("input", (e) => {
+    populateLinkExistingSelect(e.target.value);
+  });
+  document.getElementById("btn-link-to-existing").addEventListener("click", handleLinkCodeToExisting);
+  document.getElementById("btn-repeat-last-template").addEventListener("click", applyLastProductTemplate);
+  document.getElementById("btn-add-alias-manual").addEventListener("click", handleAddManualAlias);
+  document.getElementById("prod-aliases-list").addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-remove-alias]");
+    if (btn) handleRemoveAlias(btn.dataset.removeAlias);
+  });
   document.getElementById("btn-lookup-barcode").addEventListener("click", () => {
     triggerProductLookup(document.getElementById("prod-codigo").value);
   });

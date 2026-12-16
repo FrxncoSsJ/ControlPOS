@@ -1,7 +1,7 @@
 rules_version = '2';
 
 // ===============================================================
-// Assumed Data Model - ControlPOS & Inventario (Barras + QR) v6
+// Assumed Data Model - ControlPOS & Inventario (Barras + QR) v7
 // ===============================================================
 //
 // This security rules file assumes the following Cloud Firestore structures:
@@ -33,7 +33,7 @@ rules_version = '2';
 //
 // Collection: productos (Catalog & Live Stock)
 // Document ID: {codigo} (string, 1..100 chars; sanitized barcode or QR code)
-// Fields (all 10 required, strict schema):
+// Fields (10 required + 1 optional, strict schema):
 //   - nombre: string (required, 1..150 chars) - Product display name
 //   - codigo: string (required, immutable, 1..100 chars, must equal {codigo})
 //   - tipoCodigo: string (required, enum: 'BARRAS' | 'QR')
@@ -44,6 +44,7 @@ rules_version = '2';
 //   - precioVentaB2C: int (required, 0..1000000000) - Retail B2C unit price in CLP
 //   - precioVentaB2B: int (required, 0..1000000000) - Wholesale B2B unit price in CLP
 //   - updatedAt: timestamp (required, must equal request.time on create & update)
+//   - codigosAlternativos: list<string> (optional, max 100 items, excludes {codigo}) - Linked alternate barcodes sharing stock
 //
 // Collection: servicios (Customizable 1-Tap Quick Service Buttons)
 // Document ID: {servicioId} (custom slug or auto-generated Firestore ID)
@@ -257,12 +258,13 @@ service cloud.firestore {
     }
 
     // Full schema and business-logic validator for `productos/{codigo}`.
-    // Supports full product creates/edits (setDoc / merge) AND atomic stock
-    // updates (runTransaction tx.update & offline writeBatch increment()),
-    // because Firestore evaluates `request.resource.data` as the complete
-    // post-write document state.
+    // Supports full product creates/edits (setDoc / merge), barcode alias
+    // linking/unlinking (arrayUnion / arrayRemove on `codigosAlternativos`),
+    // AND atomic stock updates (runTransaction tx.update & offline writeBatch
+    // increment()), because Firestore evaluates `request.resource.data` as the
+    // complete post-write document state.
     function isValidProducto(data, docId) {
-      let allowedFields = [
+      let requiredFields = [
         'nombre',
         'codigo',
         'tipoCodigo',
@@ -273,6 +275,19 @@ service cloud.firestore {
         'precioVentaB2C',
         'precioVentaB2B',
         'updatedAt'
+      ];
+      let allowedFields = [
+        'nombre',
+        'codigo',
+        'tipoCodigo',
+        'categoria',
+        'stockActual',
+        'stockMinimo',
+        'precioCosto',
+        'precioVentaB2C',
+        'precioVentaB2B',
+        'updatedAt',
+        'codigosAlternativos'
       ];
       let validCodeTypes = ['BARRAS', 'QR'];
       let validCategories = [
@@ -286,7 +301,7 @@ service cloud.firestore {
       ];
 
       return hasOnlyAllowedFields(data, allowedFields) &&
-        hasRequiredFields(data, allowedFields) &&
+        hasRequiredFields(data, requiredFields) &&
         isValidString(docId, 1, 100) &&
         isValidString(data.codigo, 1, 100) &&
         data.codigo == docId &&
@@ -299,7 +314,15 @@ service cloud.firestore {
         isValidInt(data.precioVentaB2C, 0, 1000000000) &&
         isValidInt(data.precioVentaB2B, 0, 1000000000) &&
         data.updatedAt is timestamp &&
-        data.updatedAt == request.time;
+        data.updatedAt == request.time &&
+        (
+          !('codigosAlternativos' in data) ||
+          (
+            data.codigosAlternativos is list &&
+            data.codigosAlternativos.size() <= 100 &&
+            !(docId in data.codigosAlternativos)
+          )
+        );
     }
 
     // Full schema validator for `servicios/{servicioId}` (1-tap quick services).
